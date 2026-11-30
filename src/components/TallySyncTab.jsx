@@ -72,7 +72,14 @@ export default function TallySyncTab({ currentUser, setUpdateTrigger }) {
     const handleTestConnection = reconnectNow;
     const [showConfigModal, setShowConfigModal] = useState(false);
     const [urlDraft, setUrlDraft] = useState(tallyUrl);
-    const openConfigModal = () => { setUrlDraft(tallyUrl); setShowConfigModal(true); };
+    const [pairingDraft, setPairingDraft] = useState(() => tally.pairingCode);
+    const [copiedPairing, setCopiedPairing] = useState(false);
+    const openConfigModal = () => { setUrlDraft(tallyUrl); setPairingDraft(tally.pairingCode); setShowConfigModal(true); };
+    const copyPairingCode = (code) => {
+        navigator.clipboard?.writeText(code).catch(() => {});
+        setCopiedPairing(true);
+        setTimeout(() => setCopiedPairing(false), 2000);
+    };
     const [tdlStatus, setTdlStatus] = useState({ tdlInstalled: false, isSyncEnabled: true });
     const [copiedTdlPath, setCopiedTdlPath] = useState(false);
 
@@ -697,6 +704,8 @@ export default function TallySyncTab({ currentUser, setUpdateTrigger }) {
                                         : 'bg-emerald-50 text-emerald-700 border border-emerald-200/80'
                                     : connectionStatus === 'connecting'
                                         ? 'bg-amber-50 text-amber-700 border border-amber-200/80'
+                                        : tally.status === 'unauthorized'
+                                            ? 'bg-amber-50 text-amber-800 border border-amber-300/80'
                                         : tally.status === 'proxy-offline'
                                             ? 'bg-rose-50 text-rose-700 border border-rose-200/80'
                                             : 'bg-slate-50 text-slate-600 border border-slate-200/80'
@@ -716,13 +725,18 @@ export default function TallySyncTab({ currentUser, setUpdateTrigger }) {
                                                 <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
                                                 <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
                                             </span>
-                                            <span>TallyPrime Connected</span>
+                                            <span>TallyPrime Connected{tally.isRemote ? ' · via Internet' : ''}</span>
                                         </>
                                     )
                                 ) : connectionStatus === 'connecting' ? (
                                     <>
                                         <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-600" />
                                         <span>Searching for Tally...</span>
+                                    </>
+                                ) : tally.status === 'unauthorized' ? (
+                                    <>
+                                        <ShieldCheck className="w-3.5 h-3.5 text-amber-600" />
+                                        <span>Pairing Code Required</span>
                                     </>
                                 ) : tally.status === 'proxy-offline' ? (
                                     <>
@@ -837,7 +851,7 @@ export default function TallySyncTab({ currentUser, setUpdateTrigger }) {
                                 <span className="hidden sm:inline">{connectionStatus === 'connected' ? 'Refresh' : 'Reconnect Now'}</span>
                             </button>
 
-                            {/* Configure Server URL & Settings Button 
+                            {/* Configure Server URL, Remote Access & TDL info */}
                             <button
                                 type="button"
                                 onClick={openConfigModal}
@@ -847,7 +861,6 @@ export default function TallySyncTab({ currentUser, setUpdateTrigger }) {
                                 <Settings className="w-3.5 h-3.5 text-slate-500" />
                                 <span className="hidden sm:inline">Settings</span>
                             </button>
-                            */}
 
 
                         </div>
@@ -1000,8 +1013,40 @@ export default function TallySyncTab({ currentUser, setUpdateTrigger }) {
                     {activeSubTab === 'dashboard' && (
                         <div className="p-4 sm:p-6 space-y-5 max-w-7xl mx-auto">
                             
+                            {/* Remote device: pairing code needed once */}
+                            {tally.status === 'unauthorized' && (
+                                <div className="flex flex-col sm:flex-row sm:items-center gap-3 bg-amber-50 border border-amber-300 rounded-2xl p-4">
+                                    <ShieldCheck className="w-6 h-6 text-amber-600 shrink-0" />
+                                    <div className="flex-1 text-xs space-y-1">
+                                        <p className="font-bold text-amber-900">Tally PC mil gaya — is device ko ek baar pair karein</p>
+                                        <p className="text-amber-800">
+                                            Tally wale computer par <strong>Tally Sync → Configure → Remote Access</strong> me pairing code dikhega. Use yahan paste karein. Ye sirf ek baar karna hai.
+                                        </p>
+                                    </div>
+                                    <form
+                                        className="flex items-center gap-2 shrink-0"
+                                        onSubmit={(e) => { e.preventDefault(); tally.setPairingCode(pairingDraft); }}
+                                    >
+                                        <input
+                                            type="text"
+                                            value={pairingDraft}
+                                            onChange={(e) => setPairingDraft(e.target.value)}
+                                            placeholder="Pairing code"
+                                            autoComplete="off"
+                                            className="w-40 px-3 py-1.5 bg-white border border-amber-300 rounded-lg text-xs font-mono font-bold text-slate-800"
+                                        />
+                                        <button
+                                            type="submit"
+                                            className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white font-bold rounded-lg text-xs cursor-pointer"
+                                        >
+                                            Connect
+                                        </button>
+                                    </form>
+                                </div>
+                            )}
+
                             {/* Not-connected guidance (connection retries automatically in the background) */}
-                            {connectionStatus === 'offline' && (
+                            {connectionStatus === 'offline' && tally.status !== 'unauthorized' && (
                                 <div className={`flex items-start gap-3 rounded-2xl p-4 border ${
                                     tally.status === 'proxy-offline' ? 'bg-rose-50 border-rose-200' : 'bg-slate-50 border-slate-200'
                                 }`}>
@@ -1011,7 +1056,14 @@ export default function TallySyncTab({ currentUser, setUpdateTrigger }) {
                                     <div className="flex-1 text-xs space-y-1.5">
                                         {tally.status === 'proxy-offline' ? (
                                             <>
-                                                <p className="font-bold text-rose-800">Tally proxy is not running on this PC</p>
+                                                <p className="font-bold text-rose-800">
+                                                    {tally.publishedTunnelUrl ? 'Tally PC se connection nahi ho pa raha' : 'Tally proxy is not running on this PC'}
+                                                </p>
+                                                {tally.publishedTunnelUrl && (
+                                                    <p className="text-rose-700">
+                                                        Doosre device se: Tally wale PC par TallyPrime khula aur internet chalu hona chahiye. Tally khulte hi ye page khud connect ho jayega.
+                                                    </p>
+                                                )}
                                                 <p className="text-rose-700">
                                                     Bas TallyPrime kholiye — TDL proxy ko apne aap start kar dega aur ye page khud connect ho jayega.
                                                     Proxy manually chalane ke liye Tally me <kbd className="bg-white border border-rose-200 px-1 py-0.5 rounded font-bold">W</kbd> → <kbd className="bg-white border border-rose-200 px-1 py-0.5 rounded font-bold">F5</kbd> dabayein.
@@ -2252,6 +2304,76 @@ export default function TallySyncTab({ currentUser, setUpdateTrigger }) {
                                     </select>
                                 </div>
                             )}
+
+                            {/* Remote Access (office ke bahar se) */}
+                            <div className="p-3.5 bg-indigo-50/60 rounded-xl border border-indigo-200/80 space-y-2.5">
+                                <div className="flex items-center justify-between">
+                                    <span className="text-xs font-extrabold text-slate-800 flex items-center gap-1.5">
+                                        <ShieldCheck className="w-4 h-4 text-indigo-600" />
+                                        <span>Remote Access (office ke bahar se)</span>
+                                    </span>
+                                    {tally.remoteInfo && (
+                                        <span className={`text-[10px] font-black px-2 py-0.5 rounded-full ${
+                                            tally.remoteInfo.status === 'online' ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-200 text-slate-700'
+                                        }`}>
+                                            Tunnel: {tally.remoteInfo.status}
+                                        </span>
+                                    )}
+                                </div>
+                                {tally.remoteInfo ? (
+                                    <>
+                                        <p className="text-[11px] text-slate-600 leading-relaxed">
+                                            Ye Tally PC hai. Doosre computer/mobile par web app kholiye aur ye pairing code ek baar daaliye — uske baad wo internet se khud connect honge.
+                                        </p>
+                                        <div className="flex items-center gap-2">
+                                            <input
+                                                type="text"
+                                                readOnly
+                                                value={tally.remoteInfo.token || ''}
+                                                className="flex-1 px-2.5 py-1.5 bg-white border border-indigo-200 rounded-lg text-sm font-mono font-black tracking-wider text-slate-900 select-all"
+                                            />
+                                            <button
+                                                type="button"
+                                                onClick={() => copyPairingCode(tally.remoteInfo.token || '')}
+                                                className="px-2.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-xs font-bold shrink-0 flex items-center gap-1 cursor-pointer"
+                                            >
+                                                {copiedPairing ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                                                <span>{copiedPairing ? 'Copied!' : 'Copy Code'}</span>
+                                            </button>
+                                        </div>
+                                        <p className="text-[10px] text-slate-500 font-mono break-all">
+                                            {tally.remoteInfo.url ? `Internet URL: ${tally.remoteInfo.url}` : tally.remoteInfo.error ? `Tunnel error: ${tally.remoteInfo.error}` : 'Internet URL ban raha hai...'}
+                                        </p>
+                                        <p className="text-[10px] text-slate-400">Pairing code kisi ke saath share na karein — isse Tally ka data padha aur entry ki ja sakti hai.</p>
+                                    </>
+                                ) : (
+                                    <>
+                                        <p className="text-[11px] text-slate-600 leading-relaxed">
+                                            Is device ko Tally PC se jodne ke liye pairing code daaliye (Tally PC par isi jagah dikhta hai).
+                                        </p>
+                                        <div className="flex items-center gap-2">
+                                            <input
+                                                type="text"
+                                                value={pairingDraft}
+                                                onChange={(e) => setPairingDraft(e.target.value)}
+                                                placeholder="Pairing code"
+                                                autoComplete="off"
+                                                className="flex-1 px-2.5 py-1.5 bg-white border border-indigo-200 rounded-lg text-sm font-mono font-bold text-slate-900"
+                                            />
+                                            <button
+                                                type="button"
+                                                onClick={() => tally.setPairingCode(pairingDraft)}
+                                                className="px-2.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-xs font-bold shrink-0 cursor-pointer"
+                                            >
+                                                Save
+                                            </button>
+                                        </div>
+                                        <p className="text-[10px] text-slate-500 font-mono break-all">
+                                            {tally.publishedTunnelUrl ? `Tally PC: ${tally.publishedTunnelUrl}` : 'Tally PC abhi online nahi hai.'}
+                                        </p>
+                                    </>
+                                )}
+                            </div>
 
                             {/* TDL Add-on Status & Setup Section */}
                             <div className="p-3.5 bg-slate-50 rounded-xl border border-slate-200/80 space-y-2.5">

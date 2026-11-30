@@ -26,8 +26,28 @@ Kaise kaam karta hai:
 One-time checklist (har PC par ek baar):
 - TallyPrime me TDL load ho (neeche Step 1) aur Node.js install ho.
 - Tally me **F1 > Settings > Connectivity** → "TallyPrime acts as" = **Server / Both**, Port = **9000**.
-- Web app **usi PC ke browser me** kholein jahan Tally chal raha hai. Live site HTTPS par hai, aur browser 192.168.x.x jaise network IP par HTTP calls block kar deta hai — sirf `localhost` allow hota hai.
 - Chrome pehli baar **local network / "apps and services on this device"** permission maange to **Allow** karein.
+
+---
+
+## 🌍 Remote Access — Doosre Computer / Office ke Bahar se (v2.4)
+
+Live site HTTPS par hai, isliye browser doosre PC se `http://192.168.x.x` par jaane nahi deta. Iska hal **Cloudflare tunnel** hai:
+
+1. Proxy start hote hi `cloudflared` chalata hai. Agar wo install nahi hai, to pehli baar Cloudflare ki official GitHub release se `tally-proxy\bin\cloudflared.exe` khud download ho jata hai.
+2. Tunnel ek HTTPS URL deta hai (`https://xxxx.trycloudflare.com`). Proxy ise Firestore (`system/metadata.tallyTunnelUrl`) me daal deta hai.
+3. Doosre devices par web app ye URL Firestore se khud utha leta hai. Proxy restart hone par URL badal jata hai, phir bhi devices naya URL apne aap pakad lete hain.
+
+**Har naye device par sirf ek baar:**
+- Tally PC par web app me **Tally Sync → Settings → Remote Access** se **pairing code** copy karein.
+- Doosre device par web app kholein, "Pairing Code Required" box me code paste karke **Connect** dabayein. Code browser me save ho jata hai.
+
+**Security:**
+- Tally PC ke bahar se aane wali har request ko pairing code chahiye (LAN se aane wali bhi). Code `tally-proxy\proxy-remote.json` me rehta hai. Ye file git me nahi jaati.
+- Code kisi ke saath share na karein. Code badalna ho to `proxy-remote.json` delete karke proxy restart karein. Naya code banega, aur sab devices ko dobara pair karna hoga.
+- Tunnel band karna ho to `proxy-remote.json` me `"tunnelEnabled": false` kar dein.
+
+Zaroori: Tally PC chalu ho, TallyPrime khula ho aur internet ho. Tabhi bahar se connection banega.
 
 ---
 

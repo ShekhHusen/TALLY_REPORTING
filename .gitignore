@@ -29,3 +29,7 @@ tally-proxy/node_modules
 
 # Environment
 .env
+
+# Tally Proxy remote access (secret pairing token + downloaded cloudflared)
+tally-proxy/proxy-remote.json
+tally-proxy/bin/
