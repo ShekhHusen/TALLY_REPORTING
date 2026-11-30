@@ -1,9 +1,5 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
-    testConnection,
-    getSavedTallyUrl,
-    getSavedCompany,
-    saveCompany,
     getCachedMasters,
     cacheMasters,
     getCachedStockItems,
@@ -14,6 +10,7 @@ import {
     buildAccountingVoucherXML,
     buildInvoiceVoucherXML,
 } from '../utils/tallyService';
+import useTallyConnection from '../hooks/useTallyConnection';
 import {
     Building2, RefreshCw, Loader2, Plus, Trash2, Send,
     FileText, Package, ShoppingCart, ArrowRightLeft,
@@ -173,10 +170,10 @@ function MasterCombobox({
 // ─────────────────────────────────────────────────────────
 export default function TallyEntryTab() {
     // ── Connection & Company State ──
-    const [tallyUrl] = useState(() => getSavedTallyUrl());
-    const [connectionStatus, setConnectionStatus] = useState('idle'); // 'idle' | 'connected' | 'error'
-    const [companies, setCompanies] = useState([]);
-    const [selectedCompany, setSelectedCompany] = useState(() => getSavedCompany());
+    // Auto-discovers the proxy and reconnects on its own (see useTallyConnection)
+    const tally = useTallyConnection();
+    const { tallyUrl, companies, selectedCompany } = tally;
+    const connectionStatus = tally.status === 'connected' ? 'connected' : 'offline';
 
     // ── Master Datasets (Strictly existing from Tally) ──
     const [masters, setMasters] = useState(() => getCachedMasters().data || []);
@@ -218,40 +215,6 @@ export default function TallyEntryTab() {
 
     // ── Posting History (Current Session) ──
     const [postingHistory, setPostingHistory] = useState([]);
-
-    // ── Initial Connection & Watcher Effect ──
-    useEffect(() => {
-        let isMounted = true;
-        const checkConn = async () => {
-            try {
-                const res = await testConnection(tallyUrl);
-                if (!isMounted) return;
-                if (res.connected) {
-                    setConnectionStatus('connected');
-                    const openCos = res.companies || [];
-                    setCompanies(openCos);
-                    if (openCos.length === 0) {
-                        setSelectedCompany('');
-                        saveCompany('');
-                    } else if (!selectedCompany || !openCos.includes(selectedCompany)) {
-                        setSelectedCompany(openCos[0]);
-                        saveCompany(openCos[0]);
-                    }
-                } else {
-                    setConnectionStatus('error');
-                }
-            } catch {
-                if (isMounted) setConnectionStatus('error');
-            }
-        };
-
-        checkConn();
-        const intervalId = setInterval(checkConn, 5000);
-        return () => {
-            isMounted = false;
-            clearInterval(intervalId);
-        };
-    }, [tallyUrl, selectedCompany]);
 
     // ── Auto-Refresh Masters when Company changes ──
     const handleRefreshMasters = async () => {
@@ -727,7 +690,7 @@ export default function TallyEntryTab() {
                                 ) : (
                                     <>
                                         <AlertTriangle className="w-3.5 h-3.5 text-slate-400" />
-                                        <span>Tally Offline</span>
+                                        <span>{tally.status === 'searching' ? 'Searching for Tally...' : tally.status === 'proxy-offline' ? 'Proxy Offline · Auto-retrying' : 'Waiting for TallyPrime...'}</span>
                                     </>
                                 )}
                             </div>

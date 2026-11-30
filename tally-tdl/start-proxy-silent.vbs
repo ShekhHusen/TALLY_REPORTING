@@ -66,6 +66,11 @@ If proxyDir = "" Then
     End If
 End If
 
+' --- Already running? (Tally calls us on start AND on every company load) ---
+If ProxyIsRunning() Then
+    WScript.Quit 0
+End If
+
 ' --- Launch and sync proxy-path.cfg ---
 If proxyDir <> "" And fso.FileExists(proxyDir & "\server.js") Then
     ' Save/Sync proxy-path.cfg so manual batch scripts also know the path
@@ -77,9 +82,35 @@ If proxyDir <> "" And fso.FileExists(proxyDir & "\server.js") Then
     On Error GoTo 0
 
     WshShell.CurrentDirectory = proxyDir
+
+    ' First run on a new PC: install dependencies once (hidden, waits until done)
+    If Not fso.FolderExists(proxyDir & "\node_modules") Then
+        WshShell.Run "cmd.exe /c npm install --omit=dev >> proxy.log 2>&1", 0, True
+    End If
+
     ' Run completely hidden (0) without blocking Tally (False)
     WshShell.Run "cmd.exe /c node server.js >> proxy.log 2>&1", 0, False
 End If
 
 Set WshShell = Nothing
 Set fso = Nothing
+
+' Returns True if a proxy already answers on http://127.0.0.1:3001/health
+Function ProxyIsRunning()
+    ProxyIsRunning = False
+    On Error Resume Next
+    Dim http
+    Set http = CreateObject("MSXML2.ServerXMLHTTP.6.0")
+    If Err.Number <> 0 Then
+        Err.Clear
+        Exit Function
+    End If
+    http.setTimeouts 1000, 1000, 1500, 1500
+    http.Open "GET", "http://127.0.0.1:3001/health", False
+    http.Send
+    If Err.Number = 0 Then
+        If http.Status = 200 Then ProxyIsRunning = True
+    End If
+    Err.Clear
+    On Error GoTo 0
+End Function

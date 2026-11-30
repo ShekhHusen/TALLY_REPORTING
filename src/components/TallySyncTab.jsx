@@ -1,6 +1,5 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
-    testConnection,
     fetchLedgerMasters,
     fetchStockItems,
     fetchVouchers,
@@ -12,10 +11,6 @@ import {
     saveAutoSyncSettings,
     mergeIncrementalVouchers,
     toTallyDate,
-    getSavedTallyUrl,
-    saveTallyUrl,
-    getSavedCompany,
-    saveCompany,
     cacheMasters,
     getCachedMasters,
     cacheStockItems,
@@ -27,10 +22,11 @@ import {
     formatBytes,
     fetchTdlSyncStatus,
     DEFAULT_TALLY_URL,
-    DEFAULT_TALLY_HOST,
+    isLoopbackUrl,
 } from '../utils/tallyService';
+import useTallyConnection from '../hooks/useTallyConnection';
 import { db } from '../firebase';
-import { doc, getDoc, setDoc } from 'firebase/firestore';
+import { doc, setDoc } from 'firebase/firestore';
 import { fetchFiscalYears, getCurrentFYObject } from '../utils/fiscalYear';
 import TallyFirestorePushModal from './TallyFirestorePushModal';
 import {
@@ -66,13 +62,17 @@ export default function TallySyncTab({ currentUser, setUpdateTrigger }) {
     // 'dashboard' | 'transactions' | 'inventory' | 'masters' | 'analytics'
     const [activeSubTab, setActiveSubTab] = useState('dashboard');
 
-    // ── Connection ──
-    const [tallyUrl, setTallyUrl] = useState(() => getSavedTallyUrl());
-    const [connectionStatus, setConnectionStatus] = useState('idle'); // 'idle' | 'connecting' | 'connected' | 'error'
-    const [connectionError, setConnectionError] = useState('');
-    const [companies, setCompanies] = useState([]);
-    const [selectedCompany, setSelectedCompany] = useState(() => getSavedCompany());
+    // ── Connection (auto-discovers the proxy & auto-reconnects — see useTallyConnection) ──
+    const tally = useTallyConnection();
+    const { tallyUrl, setTallyUrl, companies, selectedCompany, setSelectedCompany, reconnectNow } = tally;
+    // Legacy-shaped status used throughout the JSX: 'connecting' | 'connected' | 'offline'
+    const connectionStatus = tally.status === 'connected'
+        ? 'connected'
+        : tally.status === 'searching' ? 'connecting' : 'offline';
+    const handleTestConnection = reconnectNow;
     const [showConfigModal, setShowConfigModal] = useState(false);
+    const [urlDraft, setUrlDraft] = useState(tallyUrl);
+    const openConfigModal = () => { setUrlDraft(tallyUrl); setShowConfigModal(true); };
     const [tdlStatus, setTdlStatus] = useState({ tdlInstalled: false, isSyncEnabled: true });
     const [copiedTdlPath, setCopiedTdlPath] = useState(false);
 
@@ -174,71 +174,6 @@ export default function TallySyncTab({ currentUser, setUpdateTrigger }) {
         setShowFilters(false);
     };
 
-    // ── Mount Check: Discover Tally & Company State Immediately on Load ──
-    useEffect(() => {
-        let isMounted = true;
-        const initialCheck = async () => {
-            try {
-                const res = await testConnection(tallyUrl);
-                if (!isMounted) return;
-                if (res.connected) {
-                    setConnectionStatus('connected');
-                    const openCompanies = res.companies || [];
-                    setCompanies(openCompanies);
-                    if (openCompanies.length === 0) {
-                        setSelectedCompany('');
-                        saveCompany('');
-                    } else {
-                        const saved = getSavedCompany();
-                        if (saved && openCompanies.includes(saved)) {
-                            setSelectedCompany(saved);
-                        } else {
-                            setSelectedCompany(openCompanies[0]);
-                            saveCompany(openCompanies[0]);
-                        }
-                    }
-                } else {
-                    setConnectionStatus('idle');
-                }
-            } catch {
-                if (isMounted) setConnectionStatus('idle');
-            }
-        };
-        initialCheck();
-        return () => { isMounted = false; };
-    }, [tallyUrl]);
-
-    // ── Firestore Shared Endpoint Sync (Keep all devices in sync without typing) ──
-    useEffect(() => {
-        let isMounted = true;
-        const loadSharedEndpoint = async () => {
-            try {
-                const snap = await getDoc(doc(db, 'system', 'metadata'));
-                if (!isMounted) return;
-                if (snap.exists()) {
-                    const data = snap.data();
-                    if (data.tallyEndpointUrl) {
-                        const localRaw = localStorage.getItem('tallysync_url');
-                        // If user hasn't set an explicit custom URL (or has default/localhost), adopt cloud URL
-                        if (!localRaw || localRaw === DEFAULT_TALLY_URL || localRaw.includes('localhost')) {
-                            setTallyUrl(prev => {
-                                if (prev !== data.tallyEndpointUrl) {
-                                    saveTallyUrl(data.tallyEndpointUrl);
-                                    return data.tallyEndpointUrl;
-                                }
-                                return prev;
-                            });
-                        }
-                    }
-                }
-            } catch {
-                // Silently ignore if offline or Firestore rule denies
-            }
-        };
-        loadSharedEndpoint();
-        return () => { isMounted = false; };
-    }, []);
-
     // ── Load Fiscal Years for Firestore Push ──
     useEffect(() => {
         const loadFYs = async () => {
@@ -258,10 +193,10 @@ export default function TallySyncTab({ currentUser, setUpdateTrigger }) {
     // Derived: active FY object
     const activeFY = useMemo(() => fyOptions.find(f => f.id === selectedFYId) || null, [fyOptions, selectedFYId]);
 
-    // ── Live Company Monitor & Incremental Auto-Push Engine ──
+    // ── TDL Status Monitor & Incremental Auto-Push Engine ──
     useEffect(() => {
         saveAutoSyncSettings(autoSyncEnabled, autoSyncInterval);
-        if (connectionStatus !== 'connected') {
+        if (connectionStatus !== 'connected' || !selectedCompany) {
             return;
         }
 
@@ -270,38 +205,9 @@ export default function TallySyncTab({ currentUser, setUpdateTrigger }) {
             isPollingRef.current = true;
 
             try {
-                // 1. Check open companies in TallyPrime
-                // This detects dynamically if user closed or opened a company in Tally
-                const connResult = await testConnection(tallyUrl);
-                if (!connResult.connected) {
-                    console.warn('[Tally Monitor] Tally connection lost');
-                    setConnectionStatus('error');
-                    setConnectionError(connResult.error || 'Connection to Tally lost');
-                    setCompanies([]);
-                    return;
-                }
-
-                const openCompanies = connResult.companies || [];
-                setCompanies(openCompanies);
-
-                if (openCompanies.length === 0) {
-                    // ZERO COMPANIES OPEN IN TALLY
-                    if (selectedCompany !== '') {
-                        console.log('[Tally Monitor] Company was closed in Tally. Setting No Company Open.');
-                        setSelectedCompany('');
-                        saveCompany('');
-                    }
-                    return;
-                }
-
-                // If currently no selected company, or selected company was closed in Tally:
-                let activeCo = selectedCompany;
-                if (!activeCo || !openCompanies.includes(activeCo)) {
-                    activeCo = openCompanies[0];
-                    console.log(`[Tally Monitor] Active company auto-selected: "${activeCo}"`);
-                    setSelectedCompany(activeCo);
-                    saveCompany(activeCo);
-                }
+                // Open companies / connection health are tracked by useTallyConnection.
+                const activeCo = selectedCompany;
+                if (!activeCo) return;
 
                 // Check TDL Add-on status in TallyPrime
                 if (activeCo) {
@@ -391,7 +297,7 @@ export default function TallySyncTab({ currentUser, setUpdateTrigger }) {
         };
 
         pollCycle();
-        const pollIntervalMs = autoSyncEnabled ? autoSyncInterval * 1000 : 4000;
+        const pollIntervalMs = autoSyncEnabled ? autoSyncInterval * 1000 : 10000;
         const intervalId = setInterval(pollCycle, pollIntervalMs);
 
         return () => {
@@ -401,38 +307,8 @@ export default function TallySyncTab({ currentUser, setUpdateTrigger }) {
     }, [autoSyncEnabled, autoSyncInterval, connectionStatus, selectedCompany, tallyUrl]);
 
     // ── Connection Handlers ──
-    const handleTestConnection = async () => {
-        setConnectionStatus('connecting');
-        setConnectionError('');
-        try {
-            const result = await testConnection(tallyUrl);
-            if (result.connected) {
-                setConnectionStatus('connected');
-                const openCompanies = result.companies || [];
-                setCompanies(openCompanies);
-                saveTallyUrl(tallyUrl);
-                if (openCompanies.length === 0) {
-                    setSelectedCompany('');
-                    saveCompany('');
-                } else if (!selectedCompany || !openCompanies.includes(selectedCompany)) {
-                    setSelectedCompany(openCompanies[0]);
-                    saveCompany(openCompanies[0]);
-                }
-            } else {
-                setConnectionStatus('error');
-                setConnectionError(result.error || 'Connection failed');
-                setCompanies([]);
-            }
-        } catch (err) {
-            setConnectionStatus('error');
-            setConnectionError(err.message || 'Connection failed');
-            setCompanies([]);
-        }
-    };
-
     const handleCompanyChange = (e) => {
         setSelectedCompany(e.target.value);
-        saveCompany(e.target.value);
     };
 
     // ── Sync Actions ──
@@ -821,7 +697,7 @@ export default function TallySyncTab({ currentUser, setUpdateTrigger }) {
                                         : 'bg-emerald-50 text-emerald-700 border border-emerald-200/80'
                                     : connectionStatus === 'connecting'
                                         ? 'bg-amber-50 text-amber-700 border border-amber-200/80'
-                                        : connectionStatus === 'error'
+                                        : tally.status === 'proxy-offline'
                                             ? 'bg-rose-50 text-rose-700 border border-rose-200/80'
                                             : 'bg-slate-50 text-slate-600 border border-slate-200/80'
                             }`}>
@@ -846,17 +722,19 @@ export default function TallySyncTab({ currentUser, setUpdateTrigger }) {
                                 ) : connectionStatus === 'connecting' ? (
                                     <>
                                         <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-600" />
-                                        <span>Connecting...</span>
+                                        <span>Searching for Tally...</span>
                                     </>
-                                ) : connectionStatus === 'error' ? (
+                                ) : tally.status === 'proxy-offline' ? (
                                     <>
                                         <WifiOff className="w-3.5 h-3.5 text-rose-500" />
-                                        <span>Disconnected</span>
+                                        <span>Proxy Offline · Auto-retrying</span>
+                                        {tally.checking && <Loader2 className="w-3 h-3 animate-spin text-rose-400" />}
                                     </>
                                 ) : (
                                     <>
                                         <Wifi className="w-3.5 h-3.5 text-slate-400" />
-                                        <span>Tally Offline</span>
+                                        <span>Waiting for TallyPrime...</span>
+                                        {tally.checking && <Loader2 className="w-3 h-3 animate-spin text-slate-400" />}
                                     </>
                                 )}
                             </div>
@@ -953,16 +831,16 @@ export default function TallySyncTab({ currentUser, setUpdateTrigger }) {
                                 onClick={handleTestConnection}
                                 disabled={connectionStatus === 'connecting'}
                                 className="flex items-center gap-1.5 px-3 py-1.5 bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 rounded-xl text-xs font-bold transition-colors shadow-2xs cursor-pointer disabled:opacity-50"
-                                title="Test connection to Tally"
+                                title="Check Tally connection right now (it also reconnects automatically)"
                             >
                                 {connectionStatus === 'connecting' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Zap className="w-3.5 h-3.5" />}
-                                <span className="hidden sm:inline">Test Connection</span>
+                                <span className="hidden sm:inline">{connectionStatus === 'connected' ? 'Refresh' : 'Reconnect Now'}</span>
                             </button>
 
                             {/* Configure Server URL & Settings Button 
                             <button
                                 type="button"
-                                onClick={() => setShowConfigModal(true)}
+                                onClick={openConfigModal}
                                 className="flex items-center gap-1 px-2.5 py-1.5 bg-slate-50 hover:bg-slate-100 text-slate-700 border border-slate-200/80 rounded-xl text-xs font-bold transition-colors cursor-pointer"
                                 title="Configure Tally URL and settings"
                             >
@@ -1122,23 +1000,56 @@ export default function TallySyncTab({ currentUser, setUpdateTrigger }) {
                     {activeSubTab === 'dashboard' && (
                         <div className="p-4 sm:p-6 space-y-5 max-w-7xl mx-auto">
                             
-                            {/* Connection Error Message Banner */}
-                            {connectionStatus === 'error' && connectionError && (
-                                <div className="flex items-start gap-3 bg-rose-50 border border-rose-200 rounded-2xl p-4">
-                                    <AlertTriangle className="w-5 h-5 text-rose-500 shrink-0 mt-0.5" />
-                                    <div className="flex-1 text-xs">
-                                        <p className="font-bold text-rose-800">{connectionError}</p>
-                                        <p className="text-rose-600 mt-1">
-                                            💡 Browser CORS policy may block direct Tally calls. Start the proxy on Tally PC (192.168.1.80): <code className="bg-rose-100 px-1.5 py-0.5 rounded font-mono">cd tally-proxy &amp;&amp; npm start</code>, then use URL: <code className="bg-rose-100 px-1.5 py-0.5 rounded font-mono">{DEFAULT_TALLY_URL}</code>.
+                            {/* Not-connected guidance (connection retries automatically in the background) */}
+                            {connectionStatus === 'offline' && (
+                                <div className={`flex items-start gap-3 rounded-2xl p-4 border ${
+                                    tally.status === 'proxy-offline' ? 'bg-rose-50 border-rose-200' : 'bg-slate-50 border-slate-200'
+                                }`}>
+                                    {tally.status === 'proxy-offline'
+                                        ? <WifiOff className="w-5 h-5 text-rose-500 shrink-0 mt-0.5" />
+                                        : <Loader2 className="w-5 h-5 text-slate-400 shrink-0 mt-0.5 animate-spin" />}
+                                    <div className="flex-1 text-xs space-y-1.5">
+                                        {tally.status === 'proxy-offline' ? (
+                                            <>
+                                                <p className="font-bold text-rose-800">Tally proxy is not running on this PC</p>
+                                                <p className="text-rose-700">
+                                                    Bas TallyPrime kholiye — TDL proxy ko apne aap start kar dega aur ye page khud connect ho jayega.
+                                                    Proxy manually chalane ke liye Tally me <kbd className="bg-white border border-rose-200 px-1 py-0.5 rounded font-bold">W</kbd> → <kbd className="bg-white border border-rose-200 px-1 py-0.5 rounded font-bold">F5</kbd> dabayein.
+                                                </p>
+                                                <p className="text-rose-600/90">
+                                                    Chrome agar <strong>"Access other apps and services on this device"</strong> / local network permission puche to <strong>Allow</strong> karein (sirf ek baar).
+                                                </p>
+                                            </>
+                                        ) : (
+                                            <>
+                                                <p className="font-bold text-slate-800">Proxy is running — waiting for TallyPrime</p>
+                                                <p className="text-slate-600">
+                                                    TallyPrime kholte hi connection apne aap ho jayega. Agar Tally khula hai phir bhi connect nahi ho raha, to Tally me
+                                                    {' '}<kbd className="bg-white border border-slate-300 px-1 py-0.5 rounded font-bold">F1 &gt; Settings &gt; Connectivity</kbd>{' '}
+                                                    me "TallyPrime acts as: Server/Both" aur Port <strong>9000</strong> set karein.
+                                                </p>
+                                            </>
+                                        )}
+                                        <p className="text-[10px] text-slate-400 font-mono">
+                                            Endpoint: {tallyUrl}{tally.lastCheckedAt ? ` · last check ${tally.lastCheckedAt.toLocaleTimeString()}` : ''}
                                         </p>
                                     </div>
-                                    <button
-                                        type="button"
-                                        onClick={() => setShowConfigModal(true)}
-                                        className="px-3 py-1 bg-rose-100 hover:bg-rose-200 text-rose-800 font-bold rounded-lg text-xs"
-                                    >
-                                        Configure
-                                    </button>
+                                    <div className="flex flex-col gap-1.5 shrink-0">
+                                        <button
+                                            type="button"
+                                            onClick={reconnectNow}
+                                            className="px-3 py-1 bg-white hover:bg-slate-100 text-slate-800 border border-slate-200 font-bold rounded-lg text-xs cursor-pointer"
+                                        >
+                                            Retry now
+                                        </button>
+                                        <button
+                                            type="button"
+                                            onClick={openConfigModal}
+                                            className="px-3 py-1 bg-white hover:bg-slate-100 text-slate-600 border border-slate-200 font-bold rounded-lg text-xs cursor-pointer"
+                                        >
+                                            Configure
+                                        </button>
+                                    </div>
                                 </div>
                             )}
 
@@ -1192,7 +1103,7 @@ export default function TallySyncTab({ currentUser, setUpdateTrigger }) {
                                     </div>
                                     <button
                                         type="button"
-                                        onClick={() => setShowConfigModal(true)}
+                                        onClick={openConfigModal}
                                         className="px-3.5 py-1.5 bg-white border border-rose-200 hover:bg-rose-100 text-rose-800 font-bold rounded-xl text-xs shrink-0 cursor-pointer"
                                     >
                                         TDL Info
@@ -2264,13 +2175,13 @@ export default function TallySyncTab({ currentUser, setUpdateTrigger }) {
                                 <div className="flex items-center justify-between mb-1.5">
                                     <label className="block text-xs font-extrabold text-slate-700">Tally Endpoint URL</label>
                                     <span className="text-[10px] text-blue-600 font-bold bg-blue-50 px-2 py-0.5 rounded-full border border-blue-100">
-                                        Main Tally PC: {DEFAULT_TALLY_HOST}
+                                        Auto-detected: {tallyUrl}
                                     </span>
                                 </div>
                                 <input
                                     type="text"
-                                    value={tallyUrl}
-                                    onChange={(e) => setTallyUrl(e.target.value)}
+                                    value={urlDraft}
+                                    onChange={(e) => setUrlDraft(e.target.value)}
                                     placeholder={DEFAULT_TALLY_URL}
                                     className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm font-bold text-slate-900 focus:bg-white focus:ring-2 focus:ring-blue-500 font-mono"
                                 />
@@ -2279,40 +2190,29 @@ export default function TallySyncTab({ currentUser, setUpdateTrigger }) {
                                     <span className="text-[11px] text-slate-400 font-medium mr-1">Quick Select:</span>
                                     <button
                                         type="button"
-                                        onClick={() => setTallyUrl(`http://${DEFAULT_TALLY_HOST}:3001`)}
+                                        onClick={() => setUrlDraft('http://localhost:3001')}
                                         className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer ${
-                                            tallyUrl === `http://${DEFAULT_TALLY_HOST}:3001`
+                                            urlDraft === 'http://localhost:3001'
                                                 ? 'bg-blue-600 text-white border-blue-600 shadow-2xs'
                                                 : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
                                         }`}
                                     >
-                                        🏢 Tally PC ({DEFAULT_TALLY_HOST}:3001)
+                                        💻 localhost:3001 (Recommended)
                                     </button>
                                     <button
                                         type="button"
-                                        onClick={() => setTallyUrl('http://localhost:3001')}
+                                        onClick={() => setUrlDraft('http://127.0.0.1:3001')}
                                         className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer ${
-                                            tallyUrl === 'http://localhost:3001'
+                                            urlDraft === 'http://127.0.0.1:3001'
                                                 ? 'bg-blue-600 text-white border-blue-600 shadow-2xs'
                                                 : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
                                         }`}
                                     >
-                                        💻 Localhost:3001
-                                    </button>
-                                    <button
-                                        type="button"
-                                        onClick={() => setTallyUrl(`http://${DEFAULT_TALLY_HOST}:9000`)}
-                                        className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer ${
-                                            tallyUrl === `http://${DEFAULT_TALLY_HOST}:9000`
-                                                ? 'bg-blue-600 text-white border-blue-600 shadow-2xs'
-                                                : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
-                                        }`}
-                                    >
-                                        ⚡ Direct Tally (9000)
+                                        🔁 127.0.0.1:3001
                                     </button>
                                 </div>
                                 <p className="text-[11px] text-slate-400 mt-2">
-                                    Default proxy: <code className="bg-slate-100 px-1 py-0.5 rounded font-mono text-slate-700">{DEFAULT_TALLY_URL}</code> · Direct: <code className="bg-slate-100 px-1 py-0.5 rounded font-mono text-slate-700">http://{DEFAULT_TALLY_HOST}:9000</code>
+                                    Default proxy: <code className="bg-slate-100 px-1 py-0.5 rounded font-mono text-slate-700">{DEFAULT_TALLY_URL}</code>. Usually you don't need to change this — the app finds the proxy automatically.
                                 </p>
                             </div>
 
@@ -2321,10 +2221,11 @@ export default function TallySyncTab({ currentUser, setUpdateTrigger }) {
                                     <ShieldCheck className="w-4 h-4 text-emerald-600" />
                                     <span>CORS Proxy Instruction</span>
                                 </p>
-                                <p>TallyPrime runs on port 9000 without CORS headers. To allow web browser communication, run:</p>
+                                <p>The TDL add-on starts the proxy automatically when TallyPrime opens. To start it by hand, run on the Tally PC:</p>
                                 <div className="bg-slate-900 text-emerald-300 font-mono text-[11px] p-2 rounded-lg select-all">
                                     cd tally-proxy &amp;&amp; npm start
                                 </div>
+                                <p className="text-[11px] text-slate-500">The live (HTTPS) site can only reach the proxy on the same PC (localhost). Network IPs like 192.168.x.x are blocked by the browser.</p>
                             </div>
 
                             {connectionStatus === 'connected' && companies.length === 0 && (
@@ -2414,17 +2315,20 @@ export default function TallySyncTab({ currentUser, setUpdateTrigger }) {
                             <button
                                 type="button"
                                 onClick={async () => {
-                                    saveTallyUrl(tallyUrl);
-                                    try {
-                                        await setDoc(doc(db, 'system', 'metadata'), {
-                                            tallyEndpointUrl: tallyUrl,
-                                            updatedAt: new Date().toISOString(),
-                                            updatedBy: currentUser?.name || 'Tally Sync'
-                                        }, { merge: true });
-                                    } catch {
-                                        // Ignore if offline
+                                    const url = (urlDraft || '').trim() || DEFAULT_TALLY_URL;
+                                    setTallyUrl(url);
+                                    // Only share network addresses with other devices; localhost means "this PC".
+                                    if (!isLoopbackUrl(url)) {
+                                        try {
+                                            await setDoc(doc(db, 'system', 'metadata'), {
+                                                tallyEndpointUrl: url,
+                                                updatedAt: new Date().toISOString(),
+                                                updatedBy: currentUser?.name || 'Tally Sync'
+                                            }, { merge: true });
+                                        } catch {
+                                            // Ignore if offline
+                                        }
                                     }
-                                    await handleTestConnection();
                                     setShowConfigModal(false);
                                 }}
                                 className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl text-xs transition-colors shadow-2xs cursor-pointer"

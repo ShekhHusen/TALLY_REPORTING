@@ -8,9 +8,13 @@
  * All data fetched stays LOCAL — no Firestore writes from this module.
  */
 
-export const DEFAULT_TALLY_HOST = '192.168.1.80';
+// The browser talks to the local tally-proxy on the Tally PC. Loopback is the only
+// plain-HTTP address an HTTPS site (Vercel) is allowed to call, so it is the default.
+export const DEFAULT_TALLY_HOST = 'localhost';
 export const DEFAULT_TALLY_PORT = '3001';
 export const DEFAULT_TALLY_URL = `http://${DEFAULT_TALLY_HOST}:${DEFAULT_TALLY_PORT}`;
+const LOOPBACK_CANDIDATES = ['http://localhost:3001', 'http://127.0.0.1:3001'];
+const PROBE_TIMEOUT_MS = 2500;
 const REQUEST_TIMEOUT_MS = 60000; // 60 seconds for large datasets
 
 // ─────────────────────────────────────────────────────────
@@ -54,9 +58,8 @@ async function sendRawRequest(xmlPayload, tallyUrl = DEFAULT_TALLY_URL) {
         }
         if (error.message.includes('Failed to fetch') || error.message.includes('NetworkError')) {
             throw new Error(
-                'Cannot connect to Tally. Ensure TallyPrime is running and CORS proxy is active.\n' +
-                'Run: cd tally-proxy && npm start\n' +
-                `Attempted URL: ${tallyUrl}`
+                'Cannot reach the Tally proxy. Open TallyPrime (the TDL starts the proxy automatically) ' +
+                `or press F5 in Tally's Web Sync screen. Attempted URL: ${tallyUrl}`
             );
         }
         throw error;
@@ -276,6 +279,86 @@ export async function testConnection(tallyUrl = DEFAULT_TALLY_URL) {
     } catch (error) {
         return { connected: false, companies: [], error: error.message };
     }
+}
+
+// ─────────────────────────────────────────────────────────
+// Endpoint Discovery (zero-touch auto-connect)
+// ─────────────────────────────────────────────────────────
+
+const stripSlash = (u) => (u || '').trim().replace(/\/+$/, '');
+
+export function isLoopbackUrl(url) {
+    try {
+        const { hostname } = new URL(url);
+        return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]';
+    } catch {
+        return false;
+    }
+}
+
+/** True when the browser would block this URL as mixed content (HTTPS page → non-loopback HTTP). */
+export function isBlockedByMixedContent(url) {
+    try {
+        if (typeof window === 'undefined' || window.location.protocol !== 'https:') return false;
+        return new URL(url).protocol === 'http:' && !isLoopbackUrl(url);
+    } catch {
+        return false;
+    }
+}
+
+/**
+ * Ping the proxy's /health endpoint.
+ * @returns {Promise<{ proxyUp: boolean, tallyReachable: boolean }>}
+ */
+export async function probeProxy(url) {
+    try {
+        const res = await fetch(`${stripSlash(url)}/health`, {
+            method: 'GET',
+            cache: 'no-store',
+            signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+        });
+        if (!res.ok) return { proxyUp: false, tallyReachable: false };
+        const data = await res.json().catch(() => ({}));
+        return { proxyUp: true, tallyReachable: !!data.tallyReachable };
+    } catch {
+        return { proxyUp: false, tallyReachable: false };
+    }
+}
+
+/**
+ * Find a working proxy endpoint and report what state Tally is in.
+ * Candidate order: saved URL → localhost → 127.0.0.1 → shared (Firestore) URL.
+ * URLs the browser would block as mixed content are skipped.
+ * @returns {Promise<{ url: string, state: 'proxy-offline'|'tally-closed'|'connected', companies: string[], error?: string }>}
+ */
+export async function discoverTallyEndpoint({ savedUrl, sharedUrl } = {}) {
+    const candidates = [...new Set(
+        [savedUrl, ...LOOPBACK_CANDIDATES, sharedUrl]
+            .map(stripSlash)
+            .filter(Boolean)
+            .filter(u => !isBlockedByMixedContent(u))
+    )];
+
+    let proxyUrl = null;
+    for (const url of candidates) {
+        const probe = await probeProxy(url);
+        if (!probe.proxyUp) continue;
+        proxyUrl = url;
+        if (!probe.tallyReachable) {
+            return { url, state: 'tally-closed', companies: [] };
+        }
+        const conn = await testConnection(url);
+        if (conn.connected) {
+            return { url, state: 'connected', companies: conn.companies || [] };
+        }
+        return { url, state: 'tally-closed', companies: [], error: conn.error };
+    }
+
+    return {
+        url: proxyUrl || stripSlash(savedUrl) || DEFAULT_TALLY_URL,
+        state: 'proxy-offline',
+        companies: [],
+    };
 }
 
 /**
@@ -813,10 +896,8 @@ const LS_KEYS = {
 export function getSavedTallyUrl() {
     try {
         const saved = localStorage.getItem(LS_KEYS.URL);
-        // Automatically upgrade to default Tally Host (192.168.1.80:3001) if unset
-        // or if still set to the legacy localhost default that fails across devices
-        if (!saved || saved === 'http://localhost:3001' || saved === 'http://localhost:9000' || saved === 'http://127.0.0.1:3001') {
-            localStorage.setItem(LS_KEYS.URL, DEFAULT_TALLY_URL);
+        // Unset, direct Tally port (no CORS), or an address the HTTPS site can't reach → default proxy
+        if (!saved || /:9000\/?$/.test(saved) || isBlockedByMixedContent(saved)) {
             return DEFAULT_TALLY_URL;
         }
         return saved;

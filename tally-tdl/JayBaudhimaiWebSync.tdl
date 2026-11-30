@@ -1,6 +1,6 @@
 ;; ============================================================================
 ;;  JAY BAUDHIMAI TRADERS - WEB REPORTING & LIVE SYNC CONNECTOR
-;;  TallyPrime TDL Module v2.2.0 (Portable Edition - Dual Path Support)
+;;  TallyPrime TDL Module v2.3.0 (Portable Edition - Zero-Touch Auto-Connect)
 ;;
 ;;  Features:
 ;;  1. Auto-Start Proxy & Auto-Connect when Tally starts up.
@@ -17,7 +17,7 @@
 
 [#System: Formulae]
     JBTAddonName         : "Jay Baudhimai Web Sync"
-    JBTAddonVersion      : "2.2.0"
+    JBTAddonVersion      : "2.3.0"
     JBTDefaultProxyPort  : 3001
     JBTDefaultTallyPort  : 9000
     JBTDefaultPortalURL  : "http://localhost:3000"
@@ -193,7 +193,7 @@
 
 [Field: JBTHeaderVerFld]
     Use    : Simple Field
-    Set As : "v2.2 Portable"
+    Set As : "v2.3 Portable"
     Style  : Normal Bold
     Width  : 15
     Align  : Right

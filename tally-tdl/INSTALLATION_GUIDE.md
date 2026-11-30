@@ -1,4 +1,4 @@
-# 🔌 Jay Baudhimai Tally Web Sync — Setup & Usage Guide (v2.2.0 Portable)
+# 🔌 Jay Baudhimai Tally Web Sync — Setup & Usage Guide (v2.3.0 Portable)
 
 Yeh guide TallyPrime me **Web Reporting Connector (TDL)** ko kisi bhi computer aur kisi bhi alag-alag folders me setup karne ke liye hai.
 
@@ -11,6 +11,23 @@ Ab aap Tally ke andar hi **dono paths** alag-alag specify kar sakte hain:
 2. **Proxy Folder Path**: Jahan `tally-proxy` (yani `server.js` aur `node_modules`) rakha hai.
 
 > Dono folders chahe alag-alag drive me hon (jaise `C:\Tally\tally-tdl` aur `D:\Servers\tally-proxy`), yeh bilkul smooth kaam karega!
+
+---
+
+## 🔌 Zero-Touch Auto-Connect (v2.3)
+
+Ek baar setup ke baad roz ka kaam bas itna hai: **TallyPrime kholo → web app khud connect ho jayega.** "Test Connection" dabane ki zaroorat nahi.
+
+Kaise kaam karta hai:
+1. Tally khulte hi TDL `start-proxy-silent.vbs` chalata hai. Proxy pehle se chal raha ho to dobara start nahi hota; `node_modules` na ho to pehli baar `npm install` khud ho jata hai.
+2. Web app (Vercel live site) har 3 second me `http://localhost:3001` dhoondhta rehta hai aur Tally milte hi connect ho jata hai. Tally band karke dobara kholne par bhi khud reconnect hota hai.
+3. Status pill batata hai kya chal raha hai: **Proxy Offline** (proxy band hai), **Waiting for TallyPrime** (proxy chal raha hai, Tally nahi mila), **No Company Open**, ya **Connected**.
+
+One-time checklist (har PC par ek baar):
+- TallyPrime me TDL load ho (neeche Step 1) aur Node.js install ho.
+- Tally me **F1 > Settings > Connectivity** → "TallyPrime acts as" = **Server / Both**, Port = **9000**.
+- Web app **usi PC ke browser me** kholein jahan Tally chal raha hai. Live site HTTPS par hai, aur browser 192.168.x.x jaise network IP par HTTP calls block kar deta hai — sirf `localhost` allow hota hai.
+- Chrome pehli baar **local network / "apps and services on this device"** permission maange to **Allow** karein.
 
 ---
 

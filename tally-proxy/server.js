@@ -18,8 +18,18 @@ const PROXY_HOST = process.env.PROXY_HOST || '0.0.0.0';
 const TALLY_HOST = process.env.TALLY_HOST || 'localhost';
 const TALLY_PORT = parseInt(process.env.TALLY_PORT || '9000', 10);
 const TALLY_URL = `http://${TALLY_HOST}:${TALLY_PORT}`;
+const PROXY_VERSION = '2.3.0';
 
 const app = express();
+
+// Chrome Private / Local Network Access: an HTTPS public site (e.g. Vercel) calling
+// http://localhost needs this header on the preflight, otherwise the browser blocks it.
+app.use((req, res, next) => {
+    if (req.headers['access-control-request-private-network']) {
+        res.setHeader('Access-Control-Allow-Private-Network', 'true');
+    }
+    next();
+});
 
 // Enable CORS for all origins
 app.use(cors({
@@ -49,33 +59,59 @@ function runSequentially(task) {
     return result;
 }
 
-// Health check endpoint with real-time Tally reachability test
+// Timestamp of the last successful Tally response (any request). Lets /health answer
+// instantly without sending Tally an extra request while it is busy.
+let lastTallyOkAt = 0;
+const HEALTH_FRESH_MS = 5000;
+
+function getNetworkIps() {
+    const ips = [];
+    for (const list of Object.values(os.networkInterfaces())) {
+        for (const iface of list || []) {
+            if (iface.family === 'IPv4' && !iface.internal) ips.push(iface.address);
+        }
+    }
+    return ips;
+}
+
+// Health check endpoint with Tally reachability test (goes through the safe queue)
 app.get('/health', async (_req, res) => {
     let tallyReachable = false;
     let latencyMs = null;
 
-    try {
-        const start = Date.now();
-        const testRes = await fetch(TALLY_URL, {
-            method: 'POST',
-            headers: { 'Content-Type': 'text/xml', 'Connection': 'close' },
-            body: '<ENVELOPE><HEADER><VERSION>1</VERSION><TALLYREQUEST>Export</TALLYREQUEST><TYPE>Data</TYPE><ID>List of Companies</ID></HEADER><BODY><DESC><STATICVARIABLES><SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT></STATICVARIABLES></DESC></BODY></ENVELOPE>',
-            signal: AbortSignal.timeout(2500),
-        });
-        if (testRes.ok) {
-            tallyReachable = true;
-            latencyMs = Date.now() - start;
+    if (Date.now() - lastTallyOkAt < HEALTH_FRESH_MS) {
+        tallyReachable = true;
+    } else {
+        try {
+            const start = Date.now();
+            const ok = await runSequentially(async () => {
+                const testRes = await fetch(TALLY_URL, {
+                    method: 'GET',
+                    headers: { 'Connection': 'close' },
+                    signal: AbortSignal.timeout(2500),
+                });
+                await testRes.text().catch(() => '');
+                return testRes.ok;
+            });
+            if (ok) {
+                tallyReachable = true;
+                latencyMs = Date.now() - start;
+                lastTallyOkAt = Date.now();
+            }
+        } catch {
+            tallyReachable = false;
         }
-    } catch {
-        tallyReachable = false;
     }
 
     res.json({
         status: 'ok',
+        service: 'tally-proxy',
+        version: PROXY_VERSION,
         proxy: `http://localhost:${PROXY_PORT}`,
         tallyTarget: TALLY_URL,
         tallyReachable,
         latencyMs,
+        networkIps: getNetworkIps(),
         timestamp: new Date().toISOString(),
     });
 });
@@ -106,6 +142,7 @@ app.post(['/', '/tally'], (req, res) => {
 
             const contentType = response.headers.get('content-type') || 'text/xml';
             const data = await response.text();
+            lastTallyOkAt = Date.now();
 
             res.set('Content-Type', contentType);
             res.send(data);
@@ -153,31 +190,32 @@ app.get('/', (_req, res) => {
     });
 });
 
-app.listen(PROXY_PORT, PROXY_HOST, () => {
-    const interfaces = os.networkInterfaces();
-    const networkIps = [];
-    for (const devName of Object.keys(interfaces)) {
-        for (const iface of interfaces[devName]) {
-            if (iface.family === 'IPv4' && !iface.internal) {
-                networkIps.push(iface.address);
-            }
-        }
-    }
+const server = app.listen(PROXY_PORT, PROXY_HOST, (err) => {
+    if (err) return; // Express 5 also calls back on errors; handled by server.on('error')
+    const networkIps = getNetworkIps();
 
     console.log('');
     console.log('  ╔══════════════════════════════════════════════════╗');
-    console.log('  ║         🔌 Tally CORS Proxy Server (Safe Queue)  ║');
+    console.log(`  ║   Tally CORS Proxy Server v${PROXY_VERSION} (Safe Queue)`.padEnd(53, ' ') + '║');
     console.log('  ╠══════════════════════════════════════════════════╣');
-    console.log(`  ║  Local:   http://localhost:${PROXY_PORT}                        ║`);
+    console.log(`  ║  Local:   http://localhost:${PROXY_PORT}`.padEnd(53, ' ') + '║');
     networkIps.forEach(ip => {
         const line = `  ║  Wi-Fi:   http://${ip}:${PROXY_PORT}`;
         console.log(line.padEnd(53, ' ') + '║');
     });
     console.log(`  ║  Tally:   ${TALLY_URL.padEnd(39, ' ')}║`);
     console.log('  ║  Mode:    Single-Flight Sequential Queue         ║');
-    console.log('  ╠══════════════════════════════════════════════════╣');
-    console.log('  ║  Default Portal Endpoint:                        ║');
-    console.log(`  ║  → http://192.168.1.80:${PROXY_PORT}                     ║`);
     console.log('  ╚══════════════════════════════════════════════════╝');
     console.log('');
+});
+
+// Single instance: Tally TDL may launch us on every company load. If the port is
+// already taken, another proxy is running — exit quietly instead of crashing.
+server.on('error', (err) => {
+    if (err.code === 'EADDRINUSE') {
+        console.log(`[PROXY] Port ${PROXY_PORT} already in use — proxy is already running. Exiting.`);
+        process.exit(0);
+    }
+    console.error('[PROXY] Server error:', err);
+    process.exit(1);
 });
