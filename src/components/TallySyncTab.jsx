@@ -36,7 +36,7 @@ import {
     ChevronLeft, ChevronRight, Zap, Filter, RotateCcw,
     BarChart3, Radio, Activity, Clock, Sparkles,
     Settings, LayoutDashboard, ShieldCheck, X,
-    FileCode, Copy, Check, Power, UploadCloud
+    Copy, Check, Power, UploadCloud
 } from 'lucide-react';
 
 const PREVIEW_PAGE_SIZE = 50;
@@ -80,6 +80,13 @@ export default function TallySyncTab({ currentUser, setUpdateTrigger }) {
         setCopiedPairing(true);
         setTimeout(() => setCopiedPairing(false), 2000);
     };
+    // Close the settings popup with Escape
+    useEffect(() => {
+        if (!showConfigModal) return;
+        const onKey = (e) => { if (e.key === 'Escape') setShowConfigModal(false); };
+        window.addEventListener('keydown', onKey);
+        return () => window.removeEventListener('keydown', onKey);
+    }, [showConfigModal]);
     const [tdlStatus, setTdlStatus] = useState({ tdlInstalled: false, isSyncEnabled: true });
     const [copiedTdlPath, setCopiedTdlPath] = useState(false);
 
@@ -2200,267 +2207,241 @@ export default function TallySyncTab({ currentUser, setUpdateTrigger }) {
             </div>
 
             {/* ═══ MODAL: TALLY CONNECTION SETTINGS ═══ */}
-            {showConfigModal && (
-                <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/40 backdrop-blur-xs animate-in fade-in duration-150">
-                    <div className="bg-white rounded-2xl shadow-xl border border-slate-200 max-w-lg w-full overflow-hidden">
-                        <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
-                            <div className="flex items-center gap-2.5">
-                                <div className="p-2 bg-blue-50 text-blue-600 rounded-xl">
-                                    <Settings className="w-5 h-5" />
-                                </div>
-                                <div>
-                                    <h3 className="text-base font-extrabold text-slate-900">Tally Server Configuration</h3>
-                                    <p className="text-xs text-slate-500 font-medium">Configure endpoint URL and connection proxy</p>
-                                </div>
-                            </div>
-                            <button
-                                type="button"
-                                onClick={() => setShowConfigModal(false)}
-                                className="p-1.5 hover:bg-slate-100 rounded-lg text-slate-400 hover:text-slate-700 transition-colors cursor-pointer"
-                            >
-                                <X className="w-5 h-5" />
-                            </button>
-                        </div>
+            {showConfigModal && (() => {
+                const STATUS_META = {
+                    connected: { label: companies.length ? 'Connected' : 'Connected · No company open', dot: companies.length ? 'bg-emerald-500' : 'bg-amber-500' },
+                    searching: { label: 'Searching...', dot: 'bg-amber-400 animate-pulse' },
+                    'tally-closed': { label: 'Waiting for TallyPrime', dot: 'bg-slate-400 animate-pulse' },
+                    'proxy-offline': { label: 'Proxy offline', dot: 'bg-rose-500' },
+                    unauthorized: { label: 'Pairing code required', dot: 'bg-amber-500' },
+                };
+                const st = STATUS_META[tally.status] || STATUS_META.searching;
+                const remote = tally.remoteInfo;
+                const TDL_PATH = 'C:\\Users\\dell\\Documents\\GitHub\\TALLY_REPORTING\\tally-tdl\\JayBaudhimaiWebSync.tdl';
+                const sectionTitle = 'text-[11px] font-extrabold text-slate-500 uppercase tracking-wider';
 
-                        <div className="p-5 space-y-4">
-                            <div>
-                                <div className="flex items-center justify-between mb-1.5">
-                                    <label className="block text-xs font-extrabold text-slate-700">Tally Endpoint URL</label>
-                                    <span className="text-[10px] text-blue-600 font-bold bg-blue-50 px-2 py-0.5 rounded-full border border-blue-100">
-                                        Auto-detected: {tallyUrl}
-                                    </span>
+                const handleSave = async () => {
+                    const url = (urlDraft || '').trim() || DEFAULT_TALLY_URL;
+                    if (url !== tallyUrl) {
+                        setTallyUrl(url);
+                        // Only share network addresses with other devices; localhost means "this PC".
+                        if (!isLoopbackUrl(url)) {
+                            try {
+                                await setDoc(doc(db, 'system', 'metadata'), {
+                                    tallyEndpointUrl: url,
+                                    updatedAt: new Date().toISOString(),
+                                    updatedBy: currentUser?.name || 'Tally Sync'
+                                }, { merge: true });
+                            } catch {
+                                // Ignore if offline
+                            }
+                        }
+                    }
+                    setShowConfigModal(false);
+                };
+
+                return (
+                    <div
+                        className="fixed inset-0 z-[60] flex items-end sm:items-center justify-center sm:p-4 bg-slate-950/50 backdrop-blur-xs animate-in fade-in duration-150"
+                        onClick={() => setShowConfigModal(false)}
+                        role="dialog"
+                        aria-modal="true"
+                        aria-labelledby="tally-config-title"
+                    >
+                        <div
+                            className="bg-white w-full sm:max-w-md max-h-[88dvh] sm:max-h-[85vh] flex flex-col rounded-t-2xl sm:rounded-2xl shadow-2xl border border-slate-200 overflow-hidden"
+                            onClick={(e) => e.stopPropagation()}
+                        >
+                            {/* Header — always visible */}
+                            <div className="shrink-0 px-4 py-3 border-b border-slate-100 flex items-center justify-between gap-3">
+                                <div className="flex items-center gap-2 min-w-0">
+                                    <Settings className="w-4.5 h-4.5 text-blue-600 shrink-0" />
+                                    <h3 id="tally-config-title" className="text-sm font-extrabold text-slate-900 truncate">Tally Settings</h3>
                                 </div>
-                                <input
-                                    type="text"
-                                    value={urlDraft}
-                                    onChange={(e) => setUrlDraft(e.target.value)}
-                                    placeholder={DEFAULT_TALLY_URL}
-                                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm font-bold text-slate-900 focus:bg-white focus:ring-2 focus:ring-blue-500 font-mono"
-                                />
-                                {/* Quick Presets */}
-                                <div className="flex flex-wrap items-center gap-1.5 mt-2">
-                                    <span className="text-[11px] text-slate-400 font-medium mr-1">Quick Select:</span>
-                                    <button
-                                        type="button"
-                                        onClick={() => setUrlDraft('http://localhost:3001')}
-                                        className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer ${
-                                            urlDraft === 'http://localhost:3001'
-                                                ? 'bg-blue-600 text-white border-blue-600 shadow-2xs'
-                                                : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
-                                        }`}
-                                    >
-                                        💻 localhost:3001 (Recommended)
-                                    </button>
-                                    <button
-                                        type="button"
-                                        onClick={() => setUrlDraft('http://127.0.0.1:3001')}
-                                        className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer ${
-                                            urlDraft === 'http://127.0.0.1:3001'
-                                                ? 'bg-blue-600 text-white border-blue-600 shadow-2xs'
-                                                : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
-                                        }`}
-                                    >
-                                        🔁 127.0.0.1:3001
-                                    </button>
-                                </div>
-                                <p className="text-[11px] text-slate-400 mt-2">
-                                    Default proxy: <code className="bg-slate-100 px-1 py-0.5 rounded font-mono text-slate-700">{DEFAULT_TALLY_URL}</code>. Usually you don't need to change this — the app finds the proxy automatically.
-                                </p>
+                                <button
+                                    type="button"
+                                    onClick={() => setShowConfigModal(false)}
+                                    className="p-2 -mr-1 hover:bg-slate-100 rounded-lg text-slate-500 hover:text-slate-800 transition-colors cursor-pointer"
+                                    aria-label="Close"
+                                >
+                                    <X className="w-5 h-5" />
+                                </button>
                             </div>
 
-                            <div className="p-3.5 bg-slate-50 rounded-xl border border-slate-200/80 text-xs text-slate-600 space-y-1.5">
-                                <p className="font-extrabold text-slate-800 flex items-center gap-1.5">
-                                    <ShieldCheck className="w-4 h-4 text-emerald-600" />
-                                    <span>CORS Proxy Instruction</span>
-                                </p>
-                                <p>The TDL add-on starts the proxy automatically when TallyPrime opens. To start it by hand, run on the Tally PC:</p>
-                                <div className="bg-slate-900 text-emerald-300 font-mono text-[11px] p-2 rounded-lg select-all">
-                                    cd tally-proxy &amp;&amp; npm start
-                                </div>
-                                <p className="text-[11px] text-slate-500">The live (HTTPS) site can only reach the proxy on the same PC (localhost). Network IPs like 192.168.x.x are blocked by the browser.</p>
-                            </div>
+                            {/* Body — scrolls on small screens */}
+                            <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-4 py-4 space-y-5">
 
-                            {connectionStatus === 'connected' && companies.length === 0 && (
-                                <div className="p-3.5 bg-amber-50 rounded-xl border border-amber-200 text-xs text-amber-800">
-                                    <p className="font-extrabold flex items-center gap-1.5 text-amber-900">
-                                        <Building2 className="w-4 h-4 text-amber-600" />
-                                        <span>No Company Open in TallyPrime</span>
-                                    </p>
-                                    <p className="text-[11px] text-amber-700 mt-1">
-                                        Open a company in TallyPrime (<kbd className="bg-white border border-amber-300 px-1 py-0.5 rounded font-bold text-slate-800">F3 &gt; Select Company</kbd>). Once opened, it will appear here automatically.
-                                    </p>
-                                </div>
-                            )}
-
-                            {companies.length > 0 && (
-                                <div>
-                                    <label className="block text-xs font-extrabold text-slate-700 mb-1.5">Active Company</label>
-                                    <select
-                                        value={selectedCompany}
-                                        onChange={handleCompanyChange}
-                                        className="w-full px-3.5 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-800 focus:bg-white"
-                                    >
-                                        {companies.map(c => <option key={c} value={c}>{c}</option>)}
-                                    </select>
-                                </div>
-                            )}
-
-                            {/* Remote Access (office ke bahar se) */}
-                            <div className="p-3.5 bg-indigo-50/60 rounded-xl border border-indigo-200/80 space-y-2.5">
-                                <div className="flex items-center justify-between">
-                                    <span className="text-xs font-extrabold text-slate-800 flex items-center gap-1.5">
-                                        <ShieldCheck className="w-4 h-4 text-indigo-600" />
-                                        <span>Remote Access (office ke bahar se)</span>
-                                    </span>
-                                    {tally.remoteInfo && (
-                                        <span className={`text-[10px] font-black px-2 py-0.5 rounded-full ${
-                                            tally.remoteInfo.status === 'online' ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-200 text-slate-700'
-                                        }`}>
-                                            Tunnel: {tally.remoteInfo.status}
+                                {/* Connection */}
+                                <section className="space-y-2">
+                                    <h4 className={sectionTitle}>Connection</h4>
+                                    <div className="flex items-center justify-between gap-2 px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-xl">
+                                        <span className="flex items-center gap-2 text-xs font-bold text-slate-800 min-w-0">
+                                            <span className={`w-2 h-2 rounded-full shrink-0 ${st.dot}`} />
+                                            <span className="truncate">{st.label}{tally.isRemote && tally.status === 'connected' ? ' · Internet' : ''}</span>
                                         </span>
+                                        <button
+                                            type="button"
+                                            onClick={reconnectNow}
+                                            className="shrink-0 p-1.5 text-slate-500 hover:text-blue-600 hover:bg-white rounded-lg cursor-pointer"
+                                            title="Refresh"
+                                            aria-label="Refresh connection"
+                                        >
+                                            <RefreshCw className={`w-3.5 h-3.5 ${tally.checking ? 'animate-spin' : ''}`} />
+                                        </button>
+                                    </div>
+                                    {companies.length > 0 && (
+                                        <select
+                                            value={selectedCompany}
+                                            onChange={handleCompanyChange}
+                                            aria-label="Active company"
+                                            className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-bold text-slate-800"
+                                        >
+                                            {companies.map(c => <option key={c} value={c}>{c}</option>)}
+                                        </select>
                                     )}
-                                </div>
-                                {tally.remoteInfo ? (
-                                    <>
-                                        <p className="text-[11px] text-slate-600 leading-relaxed">
-                                            Ye Tally PC hai. Doosre computer/mobile par web app kholiye aur ye pairing code ek baar daaliye — uske baad wo internet se khud connect honge.
-                                        </p>
-                                        <div className="flex items-center gap-2">
+                                </section>
+
+                                {/* Remote access */}
+                                <section className="space-y-2">
+                                    <div className="flex items-center justify-between gap-2">
+                                        <h4 className={sectionTitle}>Remote Access</h4>
+                                        {remote && (
+                                            <span className={`text-[10px] font-black px-2 py-0.5 rounded-full ${
+                                                remote.status === 'online' ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-200 text-slate-600'
+                                            }`}>
+                                                {remote.status === 'online' ? 'Online' : remote.status}
+                                            </span>
+                                        )}
+                                    </div>
+                                    {remote ? (
+                                        <div className="flex items-stretch gap-2">
                                             <input
                                                 type="text"
                                                 readOnly
-                                                value={tally.remoteInfo.token || ''}
-                                                className="flex-1 px-2.5 py-1.5 bg-white border border-indigo-200 rounded-lg text-sm font-mono font-black tracking-wider text-slate-900 select-all"
+                                                value={remote.token || ''}
+                                                aria-label="Pairing code"
+                                                className="flex-1 min-w-0 px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-sm font-mono font-black tracking-wider text-slate-900 select-all"
                                             />
                                             <button
                                                 type="button"
-                                                onClick={() => copyPairingCode(tally.remoteInfo.token || '')}
-                                                className="px-2.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-xs font-bold shrink-0 flex items-center gap-1 cursor-pointer"
+                                                onClick={() => copyPairingCode(remote.token || '')}
+                                                className="shrink-0 px-3 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer"
                                             >
                                                 {copiedPairing ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                                                <span>{copiedPairing ? 'Copied!' : 'Copy Code'}</span>
+                                                <span>{copiedPairing ? 'Copied' : 'Copy'}</span>
                                             </button>
                                         </div>
-                                        <p className="text-[10px] text-slate-500 font-mono break-all">
-                                            {tally.remoteInfo.url ? `Internet URL: ${tally.remoteInfo.url}` : tally.remoteInfo.error ? `Tunnel error: ${tally.remoteInfo.error}` : 'Internet URL ban raha hai...'}
-                                        </p>
-                                        <p className="text-[10px] text-slate-400">Pairing code kisi ke saath share na karein — isse Tally ka data padha aur entry ki ja sakti hai.</p>
-                                    </>
-                                ) : (
-                                    <>
-                                        <p className="text-[11px] text-slate-600 leading-relaxed">
-                                            Is device ko Tally PC se jodne ke liye pairing code daaliye (Tally PC par isi jagah dikhta hai).
-                                        </p>
-                                        <div className="flex items-center gap-2">
+                                    ) : (
+                                        <form
+                                            className="flex items-stretch gap-2"
+                                            onSubmit={(e) => { e.preventDefault(); tally.setPairingCode(pairingDraft); }}
+                                        >
                                             <input
                                                 type="text"
                                                 value={pairingDraft}
                                                 onChange={(e) => setPairingDraft(e.target.value)}
                                                 placeholder="Pairing code"
                                                 autoComplete="off"
-                                                className="flex-1 px-2.5 py-1.5 bg-white border border-indigo-200 rounded-lg text-sm font-mono font-bold text-slate-900"
+                                                aria-label="Pairing code"
+                                                className="flex-1 min-w-0 px-3 py-2 bg-white border border-slate-200 rounded-xl text-sm font-mono font-bold text-slate-900"
                                             />
                                             <button
-                                                type="button"
-                                                onClick={() => tally.setPairingCode(pairingDraft)}
-                                                className="px-2.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-xs font-bold shrink-0 cursor-pointer"
+                                                type="submit"
+                                                className="shrink-0 px-3 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold cursor-pointer"
                                             >
-                                                Save
+                                                Pair
                                             </button>
-                                        </div>
-                                        <p className="text-[10px] text-slate-500 font-mono break-all">
-                                            {tally.publishedTunnelUrl ? `Tally PC: ${tally.publishedTunnelUrl}` : 'Tally PC abhi online nahi hai.'}
-                                        </p>
-                                    </>
-                                )}
-                            </div>
-
-                            {/* TDL Add-on Status & Setup Section */}
-                            <div className="p-3.5 bg-slate-50 rounded-xl border border-slate-200/80 space-y-2.5">
-                                <div className="flex items-center justify-between">
-                                    <span className="text-xs font-extrabold text-slate-800 flex items-center gap-1.5">
-                                        <FileCode className="w-4 h-4 text-purple-600" />
-                                        <span>TallyPrime TDL Add-on</span>
-                                    </span>
-                                    {tdlStatus.tdlInstalled ? (
-                                        <span className={`text-[10px] font-black px-2 py-0.5 rounded-full flex items-center gap-1 ${
-                                            tdlStatus.isSyncEnabled 
-                                                ? 'bg-emerald-100 text-emerald-800' 
-                                                : 'bg-amber-100 text-amber-800'
-                                        }`}>
-                                            <span className={`w-1.5 h-1.5 rounded-full ${tdlStatus.isSyncEnabled ? 'bg-emerald-500' : 'bg-amber-500 animate-pulse'}`} />
-                                            {tdlStatus.isSyncEnabled ? 'Active (Sync ON)' : 'Paused (Sync OFF in Tally)'}
-                                        </span>
-                                    ) : (
-                                        <span className="text-[10px] bg-slate-200 text-slate-700 font-bold px-2 py-0.5 rounded-full">
-                                            Not Loaded
-                                        </span>
+                                        </form>
                                     )}
-                                </div>
-                                <p className="text-[11px] text-slate-500 leading-relaxed">
-                                    Load this TDL inside TallyPrime to enable <strong>Auto-Connect on Tally start</strong> and <strong>In-Tally ON/OFF Switch (Alt+W)</strong>.
-                                </p>
-                                <div className="flex items-center gap-2">
-                                    <input
-                                        type="text"
-                                        readOnly
-                                        value="C:\Users\dell\Documents\GitHub\TALLY_REPORTING\tally-tdl\JayBaudhimaiWebSync.tdl"
-                                        className="flex-1 px-2.5 py-1.5 bg-white border border-slate-200 rounded-lg text-[10px] font-mono text-slate-700 select-all"
-                                    />
+                                    {remote?.error && (
+                                        <p className="text-[11px] text-rose-600 font-medium break-words">{remote.error}</p>
+                                    )}
+                                </section>
+
+                                {/* TDL add-on */}
+                                <section className="space-y-2">
+                                    <div className="flex items-center justify-between gap-2">
+                                        <h4 className={sectionTitle}>TDL Add-on</h4>
+                                        <span className={`text-[10px] font-black px-2 py-0.5 rounded-full ${
+                                            !tdlStatus.tdlInstalled
+                                                ? 'bg-slate-200 text-slate-600'
+                                                : tdlStatus.isSyncEnabled ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'
+                                        }`}>
+                                            {!tdlStatus.tdlInstalled ? 'Not loaded' : tdlStatus.isSyncEnabled ? 'Sync ON' : 'Sync OFF'}
+                                        </span>
+                                    </div>
                                     <button
                                         type="button"
                                         onClick={() => {
-                                            navigator.clipboard.writeText('C:\\Users\\dell\\Documents\\GitHub\\TALLY_REPORTING\\tally-tdl\\JayBaudhimaiWebSync.tdl');
+                                            navigator.clipboard?.writeText(TDL_PATH).catch(() => {});
                                             setCopiedTdlPath(true);
                                             setTimeout(() => setCopiedTdlPath(false), 2000);
                                         }}
-                                        className="px-2.5 py-1.5 bg-purple-50 hover:bg-purple-100 text-purple-700 border border-purple-200 rounded-lg text-xs font-bold transition-colors shrink-0 flex items-center gap-1 cursor-pointer"
+                                        className="w-full flex items-center justify-between gap-2 px-3 py-2 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-xl text-left cursor-pointer"
+                                        title={TDL_PATH}
                                     >
-                                        {copiedTdlPath ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-                                        <span>{copiedTdlPath ? 'Copied!' : 'Copy Path'}</span>
+                                        <span className="text-[11px] font-mono text-slate-600 truncate">JayBaudhimaiWebSync.tdl</span>
+                                        <span className="shrink-0 flex items-center gap-1 text-[11px] font-bold text-purple-700">
+                                            {copiedTdlPath ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                                            {copiedTdlPath ? 'Copied' : 'Copy path'}
+                                        </span>
                                     </button>
-                                </div>
-                                <div className="text-[10px] text-slate-400 font-medium">
-                                    In Tally: Press <kbd className="bg-white border px-1 py-0.5 rounded text-slate-700">F1 &gt; TDL &amp; Add-on &gt; F4</kbd> and paste path above.
-                                </div>
+                                </section>
+
+                                {/* Advanced: manual endpoint */}
+                                <details className="group">
+                                    <summary className={`${sectionTitle} cursor-pointer select-none flex items-center gap-1 list-none [&::-webkit-details-marker]:hidden`}>
+                                        <ChevronRight className="w-3.5 h-3.5 transition-transform group-open:rotate-90" />
+                                        Advanced
+                                    </summary>
+                                    <div className="mt-2 space-y-2">
+                                        <input
+                                            type="text"
+                                            value={urlDraft}
+                                            onChange={(e) => setUrlDraft(e.target.value)}
+                                            placeholder={DEFAULT_TALLY_URL}
+                                            aria-label="Proxy URL"
+                                            className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-mono font-bold text-slate-900 focus:ring-2 focus:ring-blue-500"
+                                        />
+                                        <div className="flex flex-wrap gap-1.5">
+                                            {['http://localhost:3001', 'http://127.0.0.1:3001'].map(u => (
+                                                <button
+                                                    key={u}
+                                                    type="button"
+                                                    onClick={() => setUrlDraft(u)}
+                                                    className={`px-2.5 py-1 rounded-lg text-[11px] font-mono font-bold border cursor-pointer ${
+                                                        urlDraft === u ? 'bg-blue-600 text-white border-blue-600' : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
+                                                    }`}
+                                                >
+                                                    {u.replace('http://', '')}
+                                                </button>
+                                            ))}
+                                        </div>
+                                    </div>
+                                </details>
+                            </div>
+
+                            {/* Footer — always visible */}
+                            <div className="shrink-0 px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] border-t border-slate-100 bg-slate-50 flex items-center gap-2">
+                                <button
+                                    type="button"
+                                    onClick={() => setShowConfigModal(false)}
+                                    className="flex-1 sm:flex-none sm:ml-auto px-4 py-2.5 bg-white hover:bg-slate-100 text-slate-700 font-bold rounded-xl text-xs border border-slate-200 cursor-pointer"
+                                >
+                                    Close
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={handleSave}
+                                    className="flex-1 sm:flex-none px-4 py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl text-xs cursor-pointer"
+                                >
+                                    Save
+                                </button>
                             </div>
                         </div>
-
-                        <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-100 flex items-center justify-end gap-2">
-                            <button
-                                type="button"
-                                onClick={() => setShowConfigModal(false)}
-                                className="px-4 py-2 bg-white hover:bg-slate-100 text-slate-700 font-bold rounded-xl text-xs border border-slate-200 transition-colors cursor-pointer"
-                            >
-                                Close
-                            </button>
-                            <button
-                                type="button"
-                                onClick={async () => {
-                                    const url = (urlDraft || '').trim() || DEFAULT_TALLY_URL;
-                                    setTallyUrl(url);
-                                    // Only share network addresses with other devices; localhost means "this PC".
-                                    if (!isLoopbackUrl(url)) {
-                                        try {
-                                            await setDoc(doc(db, 'system', 'metadata'), {
-                                                tallyEndpointUrl: url,
-                                                updatedAt: new Date().toISOString(),
-                                                updatedBy: currentUser?.name || 'Tally Sync'
-                                            }, { merge: true });
-                                        } catch {
-                                            // Ignore if offline
-                                        }
-                                    }
-                                    setShowConfigModal(false);
-                                }}
-                                className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl text-xs transition-colors shadow-2xs cursor-pointer"
-                            >
-                                Save &amp; Test
-                            </button>
-                        </div>
                     </div>
-                </div>
-            )}
+                );
+            })()}
 
             {/* ═══ FLOATING REAL-TIME TOAST NOTIFICATION ═══ */}
             {/* Positioned bottom-20 on mobile to never overlap bottom navigation! */}
