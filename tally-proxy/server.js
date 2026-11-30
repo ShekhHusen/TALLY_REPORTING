@@ -12,13 +12,17 @@
 import express from 'express';
 import cors from 'cors';
 import os from 'os';
+import { loadRemoteConfig, startTunnel, isRemoteRequest, tokenMatches } from './remote.js';
 
 const PROXY_PORT = parseInt(process.env.PROXY_PORT || '3001', 10);
 const PROXY_HOST = process.env.PROXY_HOST || '0.0.0.0';
 const TALLY_HOST = process.env.TALLY_HOST || 'localhost';
 const TALLY_PORT = parseInt(process.env.TALLY_PORT || '9000', 10);
 const TALLY_URL = `http://${TALLY_HOST}:${TALLY_PORT}`;
-const PROXY_VERSION = '2.3.0';
+const PROXY_VERSION = '2.4.0';
+
+const remoteCfg = loadRemoteConfig();
+let tunnel = { getState: () => ({ status: 'disabled', url: null, error: null }) };
 
 const app = express();
 
@@ -35,8 +39,20 @@ app.use((req, res, next) => {
 app.use(cors({
     origin: '*',
     methods: ['GET', 'POST', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Accept'],
+    allowedHeaders: ['Content-Type', 'Accept', 'X-Tally-Token'],
 }));
+
+// Remote callers (LAN or Cloudflare tunnel) must send the pairing token.
+// Requests made on this PC itself (localhost) don't need it.
+app.use((req, res, next) => {
+    if (req.method === 'OPTIONS' || !isRemoteRequest(req)) return next();
+    if (tokenMatches(remoteCfg.token, req.headers['x-tally-token'])) return next();
+    res.status(401).json({
+        error: 'unauthorized',
+        authRequired: true,
+        detail: 'Pairing code missing or wrong. Copy it from the Tally PC (Tally Sync → Configure).',
+    });
+});
 
 // Parse request body as raw text (XML)
 app.use(express.text({ type: '*/*', limit: '50mb' }));
@@ -75,7 +91,7 @@ function getNetworkIps() {
 }
 
 // Health check endpoint with Tally reachability test (goes through the safe queue)
-app.get('/health', async (_req, res) => {
+app.get('/health', async (req, res) => {
     let tallyReachable = false;
     let latencyMs = null;
 
@@ -112,6 +128,10 @@ app.get('/health', async (_req, res) => {
         tallyReachable,
         latencyMs,
         networkIps: getNetworkIps(),
+        // Pairing code + tunnel URL are only revealed to the browser on this PC
+        remote: isRemoteRequest(req)
+            ? { authorized: true }
+            : { ...tunnel.getState(), token: remoteCfg.token },
         timestamp: new Date().toISOString(),
     });
 });
@@ -205,8 +225,12 @@ const server = app.listen(PROXY_PORT, PROXY_HOST, (err) => {
     });
     console.log(`  ║  Tally:   ${TALLY_URL.padEnd(39, ' ')}║`);
     console.log('  ║  Mode:    Single-Flight Sequential Queue         ║');
+    console.log(`  ║  Remote:  ${remoteCfg.tunnelEnabled ? 'Cloudflare tunnel ON' : 'tunnel OFF'}`.padEnd(53, ' ') + '║');
     console.log('  ╚══════════════════════════════════════════════════╝');
     console.log('');
+
+    // Only the instance that actually owns the port starts the tunnel
+    tunnel = startTunnel({ cfg: remoteCfg, port: PROXY_PORT });
 });
 
 // Single instance: Tally TDL may launch us on every company load. If the port is

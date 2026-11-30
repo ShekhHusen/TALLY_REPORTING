@@ -1,24 +1,33 @@
 /**
- * useTallyConnection — zero-touch connection to TallyPrime via the local tally-proxy.
+ * useTallyConnection — zero-touch connection to TallyPrime via the tally-proxy.
  *
  * Keeps looking for Tally forever (no "Test Connection" click needed):
  *   - disconnected: retries every 3s (10s after ~2 min), and instantly when the
- *     tab regains focus, becomes visible, or the network comes back.
+ *     tab regains focus, becomes visible, the network comes back, or the Tally PC
+ *     publishes a new tunnel URL.
  *   - connected: heartbeat every 4s (15s when the tab is hidden) that refreshes the
  *     list of open companies and drops back to retry mode if Tally/proxy goes away.
  *
- * status: 'searching' | 'proxy-offline' | 'tally-closed' | 'connected'
+ * On the Tally PC it talks to http://localhost:3001. On any other device it uses the
+ * Cloudflare tunnel URL the proxy publishes to Firestore (system/metadata.tallyTunnelUrl),
+ * authenticated with a one-time pairing code.
+ *
+ * status: 'searching' | 'proxy-offline' | 'unauthorized' | 'tally-closed' | 'connected'
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { doc, getDoc } from 'firebase/firestore';
+import { doc, onSnapshot, setDoc } from 'firebase/firestore';
 import { db } from '../firebase';
 import {
     testConnection,
     discoverTallyEndpoint,
+    probeProxy,
+    isLoopbackUrl,
     getSavedTallyUrl,
     saveTallyUrl,
     getSavedCompany,
     saveCompany,
+    getPairingCode,
+    savePairingCode,
 } from '../utils/tallyService';
 
 const RETRY_FAST_MS = 3000;
@@ -28,6 +37,7 @@ const HEARTBEAT_MS = 4000;
 const HEARTBEAT_HIDDEN_MS = 15000;
 
 const isHidden = () => typeof document !== 'undefined' && document.visibilityState === 'hidden';
+const isTunnelUrl = (u) => /\.trycloudflare\.com/i.test(u || '');
 
 export default function useTallyConnection() {
     const [tallyUrl, setTallyUrlState] = useState(() => getSavedTallyUrl());
@@ -37,11 +47,17 @@ export default function useTallyConnection() {
     const [error, setError] = useState('');
     const [checking, setChecking] = useState(false);
     const [lastCheckedAt, setLastCheckedAt] = useState(null);
+    const [pairingCode, setPairingCodeState] = useState(() => getPairingCode());
+    // Only filled on the Tally PC: { status, url, error, token } of the Cloudflare tunnel
+    const [remoteInfo, setRemoteInfo] = useState(null);
+    const [publishedTunnelUrl, setPublishedTunnelUrl] = useState('');
 
     const urlRef = useRef(tallyUrl);
     const statusRef = useRef('searching');
     const selectedRef = useRef(selectedCompany);
     const sharedUrlRef = useRef('');
+    const tunnelUrlRef = useRef('');
+    const publishAttemptRef = useRef('');
     const inFlightRef = useRef(false);
     const failStreakRef = useRef(0);
     const timerRef = useRef(null);
@@ -68,6 +84,26 @@ export default function useTallyConnection() {
     const updateStatus = useCallback((next) => {
         statusRef.current = next;
         setStatus(next);
+    }, []);
+
+    const switchUrl = useCallback((url) => {
+        if (url === urlRef.current) return;
+        urlRef.current = url;
+        setTallyUrlState(url);
+    }, []);
+
+    /** Tally PC only: keep tunnel info fresh; publish the URL if the proxy couldn't. */
+    const applyRemote = useCallback((remote) => {
+        if (!remote || remote.token === undefined) return; // not on the Tally PC
+        setRemoteInfo(remote);
+        const url = remote.url || '';
+        if (url && url !== tunnelUrlRef.current && url !== publishAttemptRef.current) {
+            publishAttemptRef.current = url;
+            setDoc(doc(db, 'system', 'metadata'), {
+                tallyTunnelUrl: url,
+                tallyTunnelUpdatedAt: new Date().toISOString(),
+            }, { merge: true }).catch(() => { /* proxy publishes too; ignore */ });
+        }
     }, []);
 
     const schedule = useCallback(() => {
@@ -99,6 +135,11 @@ export default function useTallyConnection() {
                     applyCompanies(res.companies || []);
                     setError('');
                     failStreakRef.current = 0;
+                    if (isLoopbackUrl(urlRef.current)) {
+                        // Cheap: proxy answers /health from cache right after a successful request
+                        const probe = await probeProxy(urlRef.current);
+                        if (!stale()) applyRemote(probe.remote);
+                    }
                     return;
                 }
             }
@@ -106,13 +147,12 @@ export default function useTallyConnection() {
             const result = await discoverTallyEndpoint({
                 savedUrl: urlRef.current,
                 sharedUrl: sharedUrlRef.current,
+                tunnelUrl: tunnelUrlRef.current,
             });
             if (stale()) return;
 
-            if (result.state !== 'proxy-offline' && result.url !== urlRef.current) {
-                urlRef.current = result.url;
-                setTallyUrlState(result.url);
-            }
+            if (result.state !== 'proxy-offline') switchUrl(result.url);
+            applyRemote(result.remote);
 
             if (result.state === 'connected') {
                 saveTallyUrl(result.url);
@@ -149,7 +189,7 @@ export default function useTallyConnection() {
                 }
             }
         }
-    }, [applyCompanies, schedule, updateStatus]);
+    }, [applyCompanies, applyRemote, schedule, switchUrl, updateStatus]);
 
     // Keep the latest check() reachable from timers/listeners (must run before the loop effect below)
     useEffect(() => { checkRef.current = check; }, [check]);
@@ -165,12 +205,18 @@ export default function useTallyConnection() {
     const setTallyUrl = useCallback((url) => {
         const clean = (url || '').trim();
         if (!clean) return;
-        urlRef.current = clean;
-        setTallyUrlState(clean);
+        switchUrl(clean);
         saveTallyUrl(clean);
         if (statusRef.current === 'connected') updateStatus('searching');
         reconnectNow();
-    }, [reconnectNow, updateStatus]);
+    }, [reconnectNow, switchUrl, updateStatus]);
+
+    /** One-time pairing code for remote devices (copied from the Tally PC). */
+    const setPairingCode = useCallback((code) => {
+        savePairingCode(code);
+        setPairingCodeState((code || '').trim());
+        reconnectNow();
+    }, [reconnectNow]);
 
     // Start the loop + wake-up listeners
     useEffect(() => {
@@ -196,21 +242,29 @@ export default function useTallyConnection() {
         };
     }, [reconnectNow]);
 
-    // Shared endpoint from Firestore — used only as an extra discovery candidate.
+    // Live endpoint info from Firestore: tunnel URL changes every time the proxy restarts.
     useEffect(() => {
-        let alive = true;
-        getDoc(doc(db, 'system', 'metadata'))
-            .then((snap) => {
-                if (!alive || !snap.exists()) return;
-                const shared = snap.data()?.tallyEndpointUrl;
-                if (shared) {
-                    sharedUrlRef.current = shared;
-                    if (statusRef.current !== 'connected') reconnectNow();
+        let unsub = () => {};
+        try {
+            unsub = onSnapshot(doc(db, 'system', 'metadata'), (snap) => {
+                const data = snap.exists() ? snap.data() : {};
+                sharedUrlRef.current = data.tallyEndpointUrl || '';
+                const tunnel = data.tallyTunnelUrl || '';
+                const changed = tunnel !== tunnelUrlRef.current;
+                tunnelUrlRef.current = tunnel;
+                setPublishedTunnelUrl(tunnel);
+                if (!changed) return;
+
+                // A remote device pointing at an old tunnel → jump straight to the new one
+                if (tunnel && isTunnelUrl(urlRef.current) && urlRef.current !== tunnel) {
+                    switchUrl(tunnel);
+                    if (statusRef.current === 'connected') updateStatus('searching');
                 }
-            })
-            .catch(() => { /* offline or rules denied — ignore */ });
-        return () => { alive = false; };
-    }, [reconnectNow]);
+                if (statusRef.current !== 'connected' || !isLoopbackUrl(urlRef.current)) reconnectNow();
+            }, () => { /* offline or rules denied — ignore */ });
+        } catch { /* Firestore unavailable */ }
+        return () => unsub();
+    }, [reconnectNow, switchUrl, updateStatus]);
 
     return {
         status,
@@ -224,5 +278,10 @@ export default function useTallyConnection() {
         setTallyUrl,
         reconnectNow,
         lastCheckedAt,
+        pairingCode,
+        setPairingCode,
+        remoteInfo,
+        publishedTunnelUrl,
+        isRemote: !isLoopbackUrl(tallyUrl),
     };
 }

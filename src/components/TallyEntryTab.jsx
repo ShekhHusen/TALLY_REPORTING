@@ -690,7 +690,7 @@ export default function TallyEntryTab() {
                                 ) : (
                                     <>
                                         <AlertTriangle className="w-3.5 h-3.5 text-slate-400" />
-                                        <span>{tally.status === 'searching' ? 'Searching for Tally...' : tally.status === 'proxy-offline' ? 'Proxy Offline · Auto-retrying' : 'Waiting for TallyPrime...'}</span>
+                                        <span>{tally.status === 'searching' ? 'Searching for Tally...' : tally.status === 'unauthorized' ? 'Pairing code chahiye (Tally Sync → Settings)' : tally.status === 'proxy-offline' ? 'Proxy Offline · Auto-retrying' : 'Waiting for TallyPrime...'}</span>
                                     </>
                                 )}
                             </div>

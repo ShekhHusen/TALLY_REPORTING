@@ -14,7 +14,15 @@ export const DEFAULT_TALLY_HOST = 'localhost';
 export const DEFAULT_TALLY_PORT = '3001';
 export const DEFAULT_TALLY_URL = `http://${DEFAULT_TALLY_HOST}:${DEFAULT_TALLY_PORT}`;
 const LOOPBACK_CANDIDATES = ['http://localhost:3001', 'http://127.0.0.1:3001'];
-const PROBE_TIMEOUT_MS = 2500;
+const PROBE_TIMEOUT_MS = 2500;         // localhost
+const REMOTE_PROBE_TIMEOUT_MS = 8000;  // Cloudflare tunnel / network
+
+/** Pairing-code header for remote (non-localhost) proxy URLs. */
+function authHeaders(url) {
+    if (isLoopbackUrl(url)) return {};
+    const token = getPairingCode();
+    return token ? { 'X-Tally-Token': token } : {};
+}
 const REQUEST_TIMEOUT_MS = 60000; // 60 seconds for large datasets
 
 // ─────────────────────────────────────────────────────────
@@ -38,6 +46,7 @@ async function sendRawRequest(xmlPayload, tallyUrl = DEFAULT_TALLY_URL) {
                 'Content-Type': 'text/xml',
                 'Connection': 'close',
                 'Accept': '*/*',
+                ...authHeaders(tallyUrl),
             },
             body: xmlPayload,
             signal: controller.signal,
@@ -45,6 +54,11 @@ async function sendRawRequest(xmlPayload, tallyUrl = DEFAULT_TALLY_URL) {
 
         clearTimeout(timeoutId);
 
+        if (response.status === 401) {
+            const err = new Error('Pairing code missing or wrong for remote Tally access.');
+            err.code = 'UNAUTHORIZED';
+            throw err;
+        }
         if (!response.ok) {
             throw new Error(`Tally HTTP Error: ${response.status} ${response.statusText}`);
         }
@@ -308,56 +322,71 @@ export function isBlockedByMixedContent(url) {
 
 /**
  * Ping the proxy's /health endpoint.
- * @returns {Promise<{ proxyUp: boolean, tallyReachable: boolean }>}
+ * `remote` (tunnel URL, pairing code) is only returned when called from the Tally PC itself.
+ * @returns {Promise<{ proxyUp: boolean, tallyReachable: boolean, unauthorized: boolean, remote: object|null }>}
  */
 export async function probeProxy(url) {
+    const down = { proxyUp: false, tallyReachable: false, unauthorized: false, remote: null };
     try {
         const res = await fetch(`${stripSlash(url)}/health`, {
             method: 'GET',
             cache: 'no-store',
-            signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+            headers: authHeaders(url),
+            signal: AbortSignal.timeout(isLoopbackUrl(url) ? PROBE_TIMEOUT_MS : REMOTE_PROBE_TIMEOUT_MS),
         });
-        if (!res.ok) return { proxyUp: false, tallyReachable: false };
-        const data = await res.json().catch(() => ({}));
-        return { proxyUp: true, tallyReachable: !!data.tallyReachable };
+        if (res.status === 401) return { ...down, proxyUp: true, unauthorized: true };
+        if (!res.ok) return down;
+        const data = await res.json().catch(() => null);
+        if (!data || data.status !== 'ok') return down;
+        return { proxyUp: true, tallyReachable: !!data.tallyReachable, unauthorized: false, remote: data.remote || null };
     } catch {
-        return { proxyUp: false, tallyReachable: false };
+        return down;
     }
 }
 
 /**
  * Find a working proxy endpoint and report what state Tally is in.
- * Candidate order: saved URL → localhost → 127.0.0.1 → shared (Firestore) URL.
+ * Candidate order on the Tally PC: saved → localhost → 127.0.0.1 → tunnel → shared.
+ * On other devices (saved URL is remote): saved → tunnel → shared → localhost.
  * URLs the browser would block as mixed content are skipped.
- * @returns {Promise<{ url: string, state: 'proxy-offline'|'tally-closed'|'connected', companies: string[], error?: string }>}
+ * @returns {Promise<{ url: string, state: 'proxy-offline'|'unauthorized'|'tally-closed'|'connected', companies: string[], remote: object|null, error?: string }>}
  */
-export async function discoverTallyEndpoint({ savedUrl, sharedUrl } = {}) {
+export async function discoverTallyEndpoint({ savedUrl, sharedUrl, tunnelUrl } = {}) {
+    const savedIsRemote = !!savedUrl && !isLoopbackUrl(savedUrl);
+    const ordered = savedIsRemote
+        ? [savedUrl, tunnelUrl, sharedUrl, ...LOOPBACK_CANDIDATES]
+        : [savedUrl, ...LOOPBACK_CANDIDATES, tunnelUrl, sharedUrl];
     const candidates = [...new Set(
-        [savedUrl, ...LOOPBACK_CANDIDATES, sharedUrl]
+        ordered
             .map(stripSlash)
             .filter(Boolean)
             .filter(u => !isBlockedByMixedContent(u))
     )];
 
-    let proxyUrl = null;
+    let fallback = null;
     for (const url of candidates) {
         const probe = await probeProxy(url);
         if (!probe.proxyUp) continue;
-        proxyUrl = url;
+        if (probe.unauthorized) {
+            // Remember it, but keep looking (e.g. localhost may still work on the Tally PC)
+            fallback = fallback || { url, state: 'unauthorized', companies: [], remote: null };
+            continue;
+        }
         if (!probe.tallyReachable) {
-            return { url, state: 'tally-closed', companies: [] };
+            return { url, state: 'tally-closed', companies: [], remote: probe.remote };
         }
         const conn = await testConnection(url);
         if (conn.connected) {
-            return { url, state: 'connected', companies: conn.companies || [] };
+            return { url, state: 'connected', companies: conn.companies || [], remote: probe.remote };
         }
-        return { url, state: 'tally-closed', companies: [], error: conn.error };
+        return { url, state: 'tally-closed', companies: [], remote: probe.remote, error: conn.error };
     }
 
-    return {
-        url: proxyUrl || stripSlash(savedUrl) || DEFAULT_TALLY_URL,
+    return fallback || {
+        url: stripSlash(savedUrl) || DEFAULT_TALLY_URL,
         state: 'proxy-offline',
         companies: [],
+        remote: null,
     };
 }
 
@@ -891,7 +920,22 @@ const LS_KEYS = {
     LAST_ALTERID: 'tallysync_last_alterid',
     AUTOSYNC_ENABLED: 'tallysync_autosync_enabled',
     AUTOSYNC_INTERVAL: 'tallysync_autosync_interval',
+    PAIRING_CODE: 'tallysync_pairing_code',
 };
+
+/** Pairing code for remote access (copied once from the Tally PC). */
+export function getPairingCode() {
+    try { return localStorage.getItem(LS_KEYS.PAIRING_CODE) || ''; }
+    catch { return ''; }
+}
+
+export function savePairingCode(code) {
+    try {
+        const clean = (code || '').trim();
+        if (clean) localStorage.setItem(LS_KEYS.PAIRING_CODE, clean);
+        else localStorage.removeItem(LS_KEYS.PAIRING_CODE);
+    } catch { /* ignore */ }
+}
 
 export function getSavedTallyUrl() {
     try {
@@ -1079,7 +1123,10 @@ export function getCachedTransactions() {
 
 export function clearTallySyncCache() {
     try {
-        Object.values(LS_KEYS).forEach(key => localStorage.removeItem(key));
+        // Keep the pairing code — clearing cached data shouldn't un-pair this device
+        Object.values(LS_KEYS)
+            .filter(key => key !== LS_KEYS.PAIRING_CODE)
+            .forEach(key => localStorage.removeItem(key));
     } catch { /* ignore */ }
 }
 

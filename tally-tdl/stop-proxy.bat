@@ -14,6 +14,9 @@ for /f "tokens=5" %%a in ('netstat -ano ^| findstr ":3001" ^| findstr "LISTENING
     taskkill /F /PID %%a >nul 2>&1
 )
 
+:: Also stop the Cloudflare tunnel the proxy started (remote access)
+taskkill /F /IM cloudflared.exe >nul 2>&1
+
 if "%FOUND%"=="1" (
     echo [SUCCESS] Tally Proxy stopped.
 ) else (
