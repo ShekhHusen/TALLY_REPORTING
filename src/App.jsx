@@ -30,7 +30,9 @@ import {
     ChevronDown,
     PanelLeftClose,
     Contact,
-    LayoutDashboard
+    LayoutDashboard,
+    LayoutGrid,
+    X
 } from 'lucide-react';
 
 const NAV_ITEMS = [
@@ -72,6 +74,7 @@ export default function App() {
 
     const [updateTrigger, setUpdateTrigger] = useState(0);
     const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+    const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
     const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
         try {
             const saved = localStorage.getItem('sidebar_collapsed');
@@ -561,27 +564,94 @@ export default function App() {
                     </div>
                 </main>
                 
-                {/* MOBILE BOTTOM NAVIGATION */}
-                <nav className="md:hidden absolute bottom-0 left-0 right-0 bg-white border-t border-gray-200 flex justify-around items-center px-2 pb-safe pt-2 shadow-[0_-4px_6px_-1px_rgba(0,0,0,0.05)] z-20">
-                    {availableTabs.slice(0, 5).map(tab => (
+                {/* MOBILE BOTTOM NAVIGATION — 4 tabs + "More" sheet when there are more than 5 */}
+                {(() => {
+                    const MAX_BAR_TABS = 5;
+                    const hasOverflow = availableTabs.length > MAX_BAR_TABS;
+                    const barTabs = hasOverflow ? availableTabs.slice(0, MAX_BAR_TABS - 1) : availableTabs;
+                    const moreTabs = hasOverflow ? availableTabs.slice(MAX_BAR_TABS - 1) : [];
+                    const activeInMore = moreTabs.find(t => t.id === activeTab);
+                    const goTo = (id) => { setActiveTab(id); setMobileMenuOpen(false); setMobileMoreOpen(false); };
+
+                    // Plain render helper (not a component) so buttons aren't remounted every render
+                    const navButton = ({ key, isActive, onClick, Icon, label }) => (
                         <button
-                            key={tab.id}
-                            onClick={() => { setActiveTab(tab.id); setMobileMenuOpen(false); }}
-                            className={`flex flex-col items-center justify-center w-full py-2 gap-1 rounded-lg ${
-                                activeTab === tab.id 
-                                ? 'text-red-600' 
-                                : 'text-gray-500 hover:text-gray-900'
+                            key={key}
+                            type="button"
+                            onClick={onClick}
+                            className={`flex flex-col items-center justify-center flex-1 min-w-0 py-2 gap-1 rounded-lg ${
+                                isActive ? 'text-red-600' : 'text-gray-500 hover:text-gray-900'
                             }`}
                         >
-                            <div className={`p-1.5 rounded-full transition-colors ${activeTab === tab.id ? 'bg-red-50' : ''}`}>
-                                <tab.icon className={`w-5 h-5 ${activeTab === tab.id ? 'fill-red-100/50' : ''}`} />
+                            <div className={`p-1.5 rounded-full transition-colors ${isActive ? 'bg-red-50' : ''}`}>
+                                <Icon className={`w-5 h-5 ${isActive ? 'fill-red-100/50' : ''}`} />
                             </div>
-                            <span className={`text-[10px] font-semibold tracking-wide ${activeTab === tab.id ? 'text-red-700' : ''}`}>
-                                {tab.label}
+                            <span className={`text-[10px] font-semibold tracking-wide truncate max-w-full px-0.5 ${isActive ? 'text-red-700' : ''}`}>
+                                {label}
                             </span>
                         </button>
-                    ))}
-                </nav>
+                    );
+
+                    return (
+                        <>
+                            {mobileMoreOpen && hasOverflow && (
+                                <div className="md:hidden fixed inset-0 z-30" onClick={() => setMobileMoreOpen(false)}>
+                                    <div className="absolute inset-0 bg-slate-950/30" />
+                                    <div
+                                        className="absolute left-0 right-0 bottom-[68px] mx-2 bg-white rounded-2xl shadow-2xl border border-slate-200 p-3 animate-in slide-in-from-bottom-5 duration-150"
+                                        onClick={(e) => e.stopPropagation()}
+                                    >
+                                        <div className="flex items-center justify-between px-1 pb-2 mb-2 border-b border-slate-100">
+                                            <span className="text-xs font-extrabold text-slate-500 uppercase tracking-wider">All Menus</span>
+                                            <button
+                                                type="button"
+                                                onClick={() => setMobileMoreOpen(false)}
+                                                className="p-1 text-slate-400 hover:text-slate-700 rounded-lg"
+                                                aria-label="Close menu"
+                                            >
+                                                <X className="w-4 h-4" />
+                                            </button>
+                                        </div>
+                                        <div className="grid grid-cols-3 gap-2">
+                                            {moreTabs.map(tab => (
+                                                <button
+                                                    key={tab.id}
+                                                    type="button"
+                                                    onClick={() => goTo(tab.id)}
+                                                    className={`flex flex-col items-center justify-center gap-1.5 py-3 px-1 rounded-xl border text-center ${
+                                                        activeTab === tab.id
+                                                            ? 'bg-red-50 border-red-200 text-red-700'
+                                                            : 'bg-slate-50 border-slate-100 text-slate-700 active:bg-slate-100'
+                                                    }`}
+                                                >
+                                                    <tab.icon className="w-5 h-5" />
+                                                    <span className="text-[11px] font-bold leading-tight">{tab.label}</span>
+                                                </button>
+                                            ))}
+                                        </div>
+                                    </div>
+                                </div>
+                            )}
+
+                            <nav className="md:hidden absolute bottom-0 left-0 right-0 bg-white border-t border-gray-200 flex justify-around items-center px-2 pb-safe pt-2 shadow-[0_-4px_6px_-1px_rgba(0,0,0,0.05)] z-40">
+                                {barTabs.map(tab => navButton({
+                                    key: tab.id,
+                                    isActive: activeTab === tab.id && !mobileMoreOpen,
+                                    onClick: () => goTo(tab.id),
+                                    Icon: tab.icon,
+                                    label: tab.label,
+                                }))}
+                                {hasOverflow && navButton({
+                                    key: '__more',
+                                    isActive: mobileMoreOpen || Boolean(activeInMore),
+                                    onClick: () => { setMobileMenuOpen(false); setMobileMoreOpen(prev => !prev); },
+                                    Icon: activeInMore && !mobileMoreOpen ? activeInMore.icon : LayoutGrid,
+                                    label: activeInMore && !mobileMoreOpen ? activeInMore.label : 'More',
+                                })}
+                            </nav>
+                        </>
+                    );
+                })()}
             </div>
         </div>
     );
