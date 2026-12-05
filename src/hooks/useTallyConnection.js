@@ -96,7 +96,8 @@ export default function useTallyConnection() {
     const applyRemote = useCallback((remote) => {
         if (!remote || remote.token === undefined) return; // not on the Tally PC
         setRemoteInfo(remote);
-        const url = remote.url || '';
+        // Only a verified link (status online) — never one that doesn't resolve yet
+        const url = remote.status === 'online' ? (remote.url || '') : '';
         if (url && url !== tunnelUrlRef.current && url !== publishAttemptRef.current) {
             publishAttemptRef.current = url;
             setDoc(doc(db, 'system', 'metadata'), {

@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { db } from '../firebase';
-import { collection, getDocs } from 'firebase/firestore';
+import { collection } from 'firebase/firestore';
+import { getDocsCached, CACHE_KEYS } from '../utils/firestoreCache';
 
 // Cached account names so we only fetch once across all instances
 let cachedAccountNames = null;
@@ -11,7 +12,7 @@ const fetchAllAccountNames = async () => {
     if (cachePromise) return cachePromise;
 
     cachePromise = (async () => {
-        const snap = await getDocs(collection(db, 'accounts'));
+        const snap = await getDocsCached(collection(db, 'accounts'), CACHE_KEYS.accounts);
         const nameMap = new Map();
         snap.forEach(d => {
             const data = d.data();

@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { db } from '../firebase';
 import { collection, getDocs, query, where, collectionGroup } from 'firebase/firestore';
+import { getDocsCached, CACHE_KEYS } from '../utils/firestoreCache';
 import { fetchFiscalYears, getCurrentFYObject } from '../utils/fiscalYear';
 import EmployeePaySlipModal from './EmployeePaySlipModal';
 import {
@@ -166,7 +167,7 @@ export default function DashboardTab({ currentUser, setActiveTab }) {
             try {
                 const [fys, snap] = await Promise.all([
                     fetchFiscalYears(),
-                    getDocs(collection(db, 'accounts'))
+                    getDocsCached(collection(db, 'accounts'), CACHE_KEYS.accounts)
                 ]);
 
                 const current = getCurrentFYObject(fys);
@@ -209,7 +210,7 @@ export default function DashboardTab({ currentUser, setActiveTab }) {
                             collectionGroup(db, 'fiscalYears'),
                             where('fyId', '==', fyId)
                         );
-                        const fySnap = await getDocs(q);
+                        const fySnap = await getDocsCached(q, CACHE_KEYS.fyBalances(fyId));
 
                         const accountDocIdToLogicalId = {};
                         accs.forEach(acc => {

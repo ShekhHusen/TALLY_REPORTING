@@ -2,6 +2,8 @@ import React, { useState, useMemo, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import { db } from '../firebase';
 import { collection, doc, writeBatch, getDocs, query, where, limit, startAfter, or, getDoc, setDoc, updateDoc, collectionGroup, deleteDoc } from 'firebase/firestore';
+import { getDocsCached, CACHE_KEYS } from '../utils/firestoreCache';
+import { mergeAccountDocs } from '../utils/tallyCompare';
 import TransactionTable from './TransactionTable';
 import AccountSearchDropdown from './AccountSearchDropdown';
 import { jsPDF } from "jspdf";
@@ -14,6 +16,8 @@ import FollowUpModal from './FollowUpModal';
 import FYBalanceComparisonModal from './FYBalanceComparisonModal';
 import AccountStatementModal from './AccountStatementModal';
 import { isRestrictedAccountUser } from './UserManagementTab';
+import { DEFAULT_DATE_PRESET, getPresetRange, getPresetLabel, formatShortDate, isMobileViewport, sliceStatementByRange, makeRangeOpeningRow, getVoucherTypes, filterByVoucherType, sumStatementTotals } from '../utils/datePresets';
+import { DatePresetTabs, DateRangeStrip, StatementOptionsSheet, OptionsButton, VoucherTypeSelect } from './StatementControls';
 import { Pencil, ClipboardList, Filter, ChevronDown, ChevronUp, Eye, EyeOff, Check, CheckCircle2, MoreVertical, X, FileText, Trash2, Scale, Calculator } from 'lucide-react';
 import { deleteTransactionRecord } from '../utils/transactionOperations';
 
@@ -129,7 +133,11 @@ export default function AccountsTab({ updateTrigger, setUpdateTrigger, allowedAc
     const [lastVisibleTxn, setLastVisibleTxn] = useState(null);
     const [hasMoreTxns, setHasMoreTxns] = useState(true);
     const [showFullDetails, setShowFullDetails] = useState(false);
-    const [isSummaryExpanded, setIsSummaryExpanded] = useState(true);
+    // Mobile: account summary starts collapsed (tap the account name to expand)
+    const [isSummaryExpanded, setIsSummaryExpanded] = useState(() => !isMobileViewport());
+    const [datePreset, setDatePreset] = useState(DEFAULT_DATE_PRESET);
+    const [voucherType, setVoucherType] = useState('all');
+    const [statementOptionsOpen, setStatementOptionsOpen] = useState(false); // mobile options sheet
 
     // All data state
     const [allAccounts, setAllAccounts] = useState([]);
@@ -143,7 +151,7 @@ export default function AccountsTab({ updateTrigger, setUpdateTrigger, allowedAc
                 // Fetch both FYs and Accounts in parallel
                 const [fys, snap] = await Promise.all([
                     fetchFiscalYears(),
-                    getDocs(collection(db, 'accounts'))
+                    getDocsCached(collection(db, 'accounts'), CACHE_KEYS.accounts)
                 ]);
 
                 // Process FYs
@@ -160,43 +168,7 @@ export default function AccountsTab({ updateTrigger, setUpdateTrigger, allowedAc
                 }
 
                 // Process Accounts
-                const accMap = new Map();
-                snap.forEach(d => {
-                    const data = d.data();
-                    const name = (data.name || '').trim();
-                    if (!name) return;
-                    const key = name.toLowerCase();
-
-                    if (!accMap.has(key)) {
-                        accMap.set(key, {
-                            id: d.id,
-                            ...data,
-                            name,
-                            allDocIds: [d.id]
-                        });
-                    } else {
-                        const existing = accMap.get(key);
-                        const allDocIds = [...new Set([...(existing.allDocIds || [existing.id]), d.id])];
-                        const preferCurrent = existing.isNewAutoCreated && !data.isNewAutoCreated;
-                        accMap.set(key, {
-                            ...(preferCurrent ? data : existing),
-                            id: preferCurrent ? d.id : existing.id,
-                            name: existing.name || name,
-                            group: data.group || existing.group || '',
-                            openingBalance: (data.openingBalance !== undefined && data.openingBalance !== 0) ? data.openingBalance : (existing.openingBalance || 0),
-                            openingBalanceType: data.openingBalanceType || existing.openingBalanceType || '',
-                            address: data.address || existing.address || '',
-                            contact: data.contact || existing.contact || '',
-                            verifiedBy: data.verifiedBy || existing.verifiedBy || null,
-                            verifiedAt: data.verifiedAt || existing.verifiedAt || null,
-                            isNewAutoCreated: existing.isNewAutoCreated && data.isNewAutoCreated,
-                            allDocIds
-                        });
-                    }
-                });
-                const accs = Array.from(accMap.values());
-                accs.sort((a, b) => a.name.localeCompare(b.name));
-                setAllAccounts(accs);
+                setAllAccounts(mergeAccountDocs(snap));
             } catch (err) {
                 console.error("Error loading initial data:", err);
             }
@@ -220,7 +192,7 @@ export default function AccountsTab({ updateTrigger, setUpdateTrigger, allowedAc
                     collectionGroup(db, 'fiscalYears'),
                     where('fyId', '==', selectedFY)
                 );
-                const snap = await getDocs(q);
+                const snap = await getDocsCached(q, CACHE_KEYS.fyBalances(selectedFY));
                 
                 // Map physical docIds back to our merged logical account IDs
                 const accountDocIdToLogicalId = {};
@@ -604,6 +576,31 @@ export default function AccountsTab({ updateTrigger, setUpdateTrigger, allowedAc
         });
     }, [accountTxns, detailFYData, selectedAccount, fyBalances]);
 
+    // --- Date range preset (running balances stay computed over the whole FY) ---
+    const statementDateRange = useMemo(() => getPresetRange(datePreset), [datePreset]);
+
+    const statementRange = useMemo(() => {
+        if (!statementDateRange) return null;
+        const fyData = detailFYData || (selectedAccount && fyBalances[selectedAccount.id]) || null;
+        return sliceStatementByRange(processedAccountTxns, fyData?.openingBalance, fyData?.openingBalanceType, statementDateRange);
+    }, [statementDateRange, processedAccountTxns, detailFYData, selectedAccount, fyBalances]);
+
+    // Voucher type filter: choices come from the whole FY so they don't jump around between presets.
+    // Running balances on rows stay the real ledger balance after each voucher.
+    const statementVoucherTypes = useMemo(() => {
+        const types = getVoucherTypes(processedAccountTxns);
+        return voucherType !== 'all' && !types.includes(voucherType) ? [...types, voucherType] : types;
+    }, [processedAccountTxns, voucherType]);
+
+    // Rows shown in the table / exported
+    const rangeTxns = statementRange ? statementRange.rows : processedAccountTxns;
+    const statementTxns = useMemo(() => filterByVoucherType(rangeTxns, voucherType), [rangeTxns, voucherType]);
+    const statementTotals = useMemo(() => sumStatementTotals(statementTxns), [statementTxns]);
+    const statementDisplayTxns = useMemo(() => {
+        const obRow = statementRange ? makeRangeOpeningRow(statementRange.openingSigned, statementDateRange) : null;
+        return obRow ? [obRow, ...statementTxns] : statementTxns;
+    }, [statementRange, statementDateRange, statementTxns]);
+
     const refreshStatementFYData = async () => {
         if (selectedAccount && detailFY) {
             try {
@@ -648,6 +645,10 @@ export default function AccountsTab({ updateTrigger, setUpdateTrigger, allowedAc
         setSelectedAccount(acc);
         setDetailFY(selectedFY);
         setDetailFYData(fyBalances[acc.id] || null);
+        setDatePreset(DEFAULT_DATE_PRESET);
+        setVoucherType('all');
+        setIsSummaryExpanded(!isMobileViewport());
+        setStatementOptionsOpen(false);
         setView('details');
         setAccountTxns([]);
         setLastVisibleTxn(null);
@@ -705,13 +706,23 @@ export default function AccountsTab({ updateTrigger, setUpdateTrigger, allowedAc
         doc.setFontSize(10);
         doc.text(`Account Name: ${selectedAccount.name}`, 14, 22);
         doc.text(`Account Group: ${selectedAccount.group || 'N/A'}`, 14, 28);
-        doc.text(`Opening Balance: ${displayBalance.openingBalance || 0} ${displayBalance.openingBalanceType || ''}`, 130, 22);
-        doc.text(`Closing Balance: ${displayBalance.closingBalance || 0} ${displayBalance.closingBalanceType || ''}`, 130, 28);
+        if (statementRange) {
+            doc.text(`Opening Balance: ${formatCurrency(statementRange.opening.amount)} ${statementRange.opening.type}`, 130, 22);
+            doc.text(`Closing Balance: ${formatCurrency(statementRange.closing.amount)} ${statementRange.closing.type}`, 130, 28);
+            doc.text(`Period: ${getPresetLabel(datePreset)} (${statementDateRange.start} to ${statementDateRange.end})`, 14, 34);
+        } else {
+            doc.text(`Opening Balance: ${displayBalance.openingBalance || 0} ${displayBalance.openingBalanceType || ''}`, 130, 22);
+            doc.text(`Closing Balance: ${displayBalance.closingBalance || 0} ${displayBalance.closingBalanceType || ''}`, 130, 28);
+        }
+        
+        if (voucherType !== 'all') {
+            doc.text(`Voucher Type: ${voucherType}`, statementRange ? 130 : 14, 34);
+        }
         
         const tableColumn = ["Date", "Particulars", "Vch Type", "Vch No", "Debit", "Credit", "Balance"];
         const tableRows = [];
 
-        processedAccountTxns.forEach(t => {
+        statementTxns.forEach(t => {
             const isDebit = t.accountDebitAmt > 0 || (t.accountCreditAmt === 0 && (
                 (t.debitAccount && t.debitAccount.toLowerCase() === selectedAccount.name.toLowerCase()) ||
                 (t.allDebitAccounts && t.allDebitAccounts.some(n => n.toLowerCase() === selectedAccount.name.toLowerCase()))
@@ -741,7 +752,7 @@ export default function AccountsTab({ updateTrigger, setUpdateTrigger, allowedAc
         autoTable(doc, {
             head: [tableColumn],
             body: tableRows,
-            startY: 35,
+            startY: (statementRange || voucherType !== 'all') ? 40 : 35,
             styles: { fontSize: 8, cellPadding: 2, overflow: 'linebreak' },
             columnStyles: { 
                 0: { cellWidth: 'wrap' }, // Date
@@ -755,7 +766,8 @@ export default function AccountsTab({ updateTrigger, setUpdateTrigger, allowedAc
             margin: { left: 14, right: 14 }
         });
 
-        doc.save(`${selectedAccount.name}_Statement_FY${detailFY}.pdf`);
+        const rangeSuffix = (statementDateRange ? `_${statementDateRange.start}_to_${statementDateRange.end}` : '') + (voucherType !== 'all' ? `_${voucherType.replace(/[^a-zA-Z0-9]/g, '_')}` : '');
+        doc.save(`${selectedAccount.name}_Statement_FY${detailFY}${rangeSuffix}.pdf`);
     };
 
     const exportToExcel = () => {
@@ -764,7 +776,7 @@ export default function AccountsTab({ updateTrigger, setUpdateTrigger, allowedAc
         const activeFY = fyOptions.find(f => f.id === detailFY);
         const fyName = activeFY?.name || detailFY;
         
-        const formattedData = processedAccountTxns.map(t => {
+        const formattedData = statementTxns.map(t => {
             const isDebit = t.accountDebitAmt > 0 || (t.accountCreditAmt === 0 && (
                 (t.debitAccount && t.debitAccount.toLowerCase() === selectedAccount.name.toLowerCase()) ||
                 (t.allDebitAccounts && t.allDebitAccounts.some(n => n.toLowerCase() === selectedAccount.name.toLowerCase()))
@@ -796,7 +808,8 @@ export default function AccountsTab({ updateTrigger, setUpdateTrigger, allowedAc
         const worksheet = XLSX.utils.json_to_sheet(formattedData);
         const workbook = XLSX.utils.book_new();
         XLSX.utils.book_append_sheet(workbook, worksheet, "Statement");
-        XLSX.writeFile(workbook, `${selectedAccount.name}_Statement_${fyName}.xlsx`);
+        const rangeSuffix = (statementDateRange ? `_${statementDateRange.start}_to_${statementDateRange.end}` : '') + (voucherType !== 'all' ? `_${voucherType.replace(/[^a-zA-Z0-9]/g, '_')}` : '');
+        XLSX.writeFile(workbook, `${selectedAccount.name}_Statement_${fyName}${rangeSuffix}.xlsx`);
     };
 
     const handleDeleteAccount = async (targetAccount = null) => {
@@ -858,7 +871,7 @@ export default function AccountsTab({ updateTrigger, setUpdateTrigger, allowedAc
                     {/* Header Top Bar */}
                     <div className="p-4 sm:px-6 sm:py-4 border-b border-slate-100 flex flex-col gap-4 sm:gap-4 shrink-0 bg-white rounded-t-2xl z-20">
                         {/* Row 1: Back, FY, and Actions */}
-                        <div className="flex justify-between items-center w-full">
+                        <div className="flex flex-wrap justify-between items-center w-full gap-2">
                             <div className="flex items-center gap-2 sm:gap-3">
                                 <button 
                                     onClick={() => setView('directory')}
@@ -876,10 +889,16 @@ export default function AccountsTab({ updateTrigger, setUpdateTrigger, allowedAc
                                     {fyOptions.length === 0 && <option value="">No FY</option>}
                                     {fyOptions.map(fy => <option key={fy.id} value={fy.id}>{fy.name}</option>)}
                                 </select>
+
+                                {/* Date range presets (desktop/tablet; mobile uses the Options sheet) */}
+                                <DatePresetTabs value={datePreset} onChange={setDatePreset} className="hidden md:flex" />
+                                <VoucherTypeSelect voucherTypes={statementVoucherTypes} value={voucherType} onChange={setVoucherType} className="hidden md:block" />
                             </div>
                             
                             <div className="flex items-center gap-2 sm:gap-3">
-                                <label className="flex items-center gap-1.5 sm:gap-2 text-xs sm:text-sm font-semibold text-slate-600 cursor-pointer hover:text-slate-900 transition-colors">
+                                {/* Mobile: one button opens reports, date range, full details and exports */}
+                                <OptionsButton onClick={() => setStatementOptionsOpen(true)} expanded={statementOptionsOpen} />
+                                <label className="hidden md:flex items-center gap-1.5 sm:gap-2 text-xs sm:text-sm font-semibold text-slate-600 cursor-pointer hover:text-slate-900 transition-colors">
                                     <input 
                                         type="checkbox" 
                                         checked={showFullDetails}
@@ -892,7 +911,7 @@ export default function AccountsTab({ updateTrigger, setUpdateTrigger, allowedAc
                                     <button 
                                         type="button"
                                         onClick={() => setStatementModalOpen(true)}
-                                        className="flex items-center justify-center w-8 h-8 sm:w-auto sm:px-3 sm:py-1.5 gap-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 rounded-lg text-sm font-bold transition-colors shrink-0 cursor-pointer border border-indigo-200 shadow-2xs"
+                                        className="hidden md:flex items-center justify-center w-8 h-8 sm:w-auto sm:px-3 sm:py-1.5 gap-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 rounded-lg text-sm font-bold transition-colors shrink-0 cursor-pointer border border-indigo-200 shadow-2xs"
                                         title="Interest Calculator"
                                     >
                                         <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-chart-no-axes-combined preview-icon"><path d="M12 16v5"/><path d="M16 14.639V21"/><path d="M20 10.656V21"/><path d="m22 3-8.646 8.646a.5.5 0 0 1-.708 0L9.354 8.354a.5.5 0 0 0-.707 0L2 15"/><path d="M4 18.463V21"/><path d="M8 14.656V21"/></svg>
@@ -902,7 +921,7 @@ export default function AccountsTab({ updateTrigger, setUpdateTrigger, allowedAc
                                 )}
                                 <button 
                                     onClick={exportToPDF}
-                                    className="flex items-center justify-center w-8 h-8 sm:w-auto sm:px-3 sm:py-1.5 gap-1.5 bg-rose-100 hover:bg-rose-200 text-rose-700 rounded-lg text-sm font-bold transition-colors shrink-0"
+                                    className="hidden md:flex items-center justify-center w-8 h-8 sm:w-auto sm:px-3 sm:py-1.5 gap-1.5 bg-rose-100 hover:bg-rose-200 text-rose-700 rounded-lg text-sm font-bold transition-colors shrink-0"
                                     title="Export PDF"
                                 >
                                     <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2.5}><path strokeLinecap="round" strokeLinejoin="round" d="M12 10v6m0 0l-3-3m3 3l3-3m2 8H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" /></svg>
@@ -910,7 +929,7 @@ export default function AccountsTab({ updateTrigger, setUpdateTrigger, allowedAc
                                 </button>
                                 <button 
                                     onClick={exportToExcel}
-                                    className="flex items-center justify-center w-8 h-8 sm:w-auto sm:px-3 sm:py-1.5 gap-1.5 bg-emerald-100 hover:bg-emerald-200 text-emerald-700 rounded-lg text-sm font-bold transition-colors shrink-0"
+                                    className="hidden md:flex items-center justify-center w-8 h-8 sm:w-auto sm:px-3 sm:py-1.5 gap-1.5 bg-emerald-100 hover:bg-emerald-200 text-emerald-700 rounded-lg text-sm font-bold transition-colors shrink-0"
                                     title="Export Excel"
                                 >
                                     <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2.5}><path strokeLinecap="round" strokeLinejoin="round" d="M9 17v-2m3 2v-4m3 4v-6m2 10H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" /></svg>
@@ -950,6 +969,14 @@ export default function AccountsTab({ updateTrigger, setUpdateTrigger, allowedAc
                             closingBalanceType: '',
                             fyName: fyOptions.find(f => f.id === detailFY)?.name || 'Selected FY'
                         };
+                        // With a date preset the cards show that period's figures
+                        const cardTotals = (statementRange || voucherType !== 'all') ? statementTotals : displayBalance;
+                        const cardOpening = statementRange
+                            ? statementRange.opening
+                            : { amount: displayBalance.openingBalance, type: displayBalance.openingBalanceType };
+                        const cardClosing = statementRange
+                            ? statementRange.closing
+                            : { amount: displayBalance.closingBalance, type: displayBalance.closingBalanceType };
                         return (
                             <div className="p-4 sm:p-5 border-b border-slate-100 bg-slate-50/50 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 shrink-0 transition-all duration-300 ease-in-out">
                                 {/* Info Card (Span 2) */}
@@ -977,14 +1004,14 @@ export default function AccountsTab({ updateTrigger, setUpdateTrigger, allowedAc
                                         <div className="text-[11px] font-bold text-slate-500 uppercase tracking-wider flex items-center gap-1.5">
                                             <div className="w-1.5 h-1.5 rounded-full bg-rose-400"></div> Total Debit
                                         </div>
-                                        <div className="text-sm font-bold text-rose-600">{formatCurrency(displayBalance.totalDebit)}</div>
+                                        <div className="text-sm font-bold text-rose-600">{formatCurrency(cardTotals.totalDebit)}</div>
                                     </div>
                                     <div className="w-full h-px bg-slate-100 mb-2.5"></div>
                                     <div className="flex justify-between items-end">
                                         <div className="text-[11px] font-bold text-slate-500 uppercase tracking-wider flex items-center gap-1.5">
                                             <div className="w-1.5 h-1.5 rounded-full bg-emerald-400"></div> Total Credit
                                         </div>
-                                        <div className="text-sm font-bold text-emerald-600">{formatCurrency(displayBalance.totalCredit)}</div>
+                                        <div className="text-sm font-bold text-emerald-600">{formatCurrency(cardTotals.totalCredit)}</div>
                                     </div>
                                 </div>
 
@@ -995,19 +1022,19 @@ export default function AccountsTab({ updateTrigger, setUpdateTrigger, allowedAc
                                     </div>
                                     <div className="relative z-10 flex justify-between items-end mb-2">
                                         <div className="text-[11px] font-bold text-slate-500 uppercase tracking-wider flex items-center gap-1.5">
-                                            Opening
+                                            Opening{statementDateRange ? ` (${formatShortDate(statementDateRange.start)})` : ''}
                                         </div>
                                         <div className="text-sm font-semibold text-slate-600">
-                                            {formatCurrency(displayBalance.openingBalance)} <span className="text-xs font-normal ml-0.5">{displayBalance.openingBalanceType}</span>
+                                            {formatCurrency(cardOpening.amount)} <span className="text-xs font-normal ml-0.5">{cardOpening.type}</span>
                                         </div>
                                     </div>
                                     <div className="w-full h-px bg-indigo-200/50 mb-2 relative z-10"></div>
                                     <div className="relative z-10 flex flex-col items-start mt-auto">
                                         <div className="text-[11px] font-bold text-indigo-600 uppercase tracking-wider mb-0.5 flex items-center gap-1.5">
-                                            <div className="w-1.5 h-1.5 rounded-full bg-indigo-500 shadow-[0_0_8px_rgba(99,102,241,0.8)]"></div> Closing
+                                            <div className="w-1.5 h-1.5 rounded-full bg-indigo-500 shadow-[0_0_8px_rgba(99,102,241,0.8)]"></div> Closing{statementDateRange ? ` (${formatShortDate(statementDateRange.end)})` : ''}
                                         </div>
                                         <div className="text-xl font-black text-indigo-950 tracking-tight leading-none mt-1">
-                                            {formatCurrency(displayBalance.closingBalance)} <span className="text-sm font-bold text-indigo-600 ml-0.5">{displayBalance.closingBalanceType}</span>
+                                            {formatCurrency(cardClosing.amount)} <span className="text-sm font-bold text-indigo-600 ml-0.5">{cardClosing.type}</span>
                                         </div>
                                     </div>
                                 </div>
@@ -1016,8 +1043,17 @@ export default function AccountsTab({ updateTrigger, setUpdateTrigger, allowedAc
                     })()}
 
                     <div className="overflow-auto flex-1 p-0">
+                        <DateRangeStrip
+                            preset={datePreset}
+                            range={statementDateRange}
+                            fallbackLabel={fyOptions.find(f => f.id === detailFY)?.name || 'Selected FY'}
+                            count={statementTxns.length}
+                            loading={loadingTxns}
+                            voucherType={voucherType}
+                            onShowAll={() => { setDatePreset('all'); setVoucherType('all'); }}
+                        />
                         <TransactionTable 
-                            transactions={processedAccountTxns} 
+                            transactions={statementDisplayTxns} 
                             showFullDetails={showFullDetails} 
                             isStatementView={true} 
                             selectedAccountName={selectedAccount.name} 
@@ -1046,6 +1082,28 @@ export default function AccountsTab({ updateTrigger, setUpdateTrigger, allowedAc
                         )}
                     </div>
                 </div>
+
+                {/* Mobile Options sheet: reports, date range, full details, exports */}
+                <StatementOptionsSheet
+                    open={statementOptionsOpen}
+                    onClose={() => setStatementOptionsOpen(false)}
+                    reports={isRestrictedUser ? [] : [{
+                        id: 'reports',
+                        label: 'Reports',
+                        Icon: Calculator,
+                        onClick: () => { setStatementOptionsOpen(false); setStatementModalOpen(true); },
+                    }]}
+                    datePreset={datePreset}
+                    onDatePresetChange={setDatePreset}
+                    rangeFallbackLabel={fyOptions.find(f => f.id === detailFY)?.name || 'Selected FY'}
+                    voucherTypes={statementVoucherTypes}
+                    voucherType={voucherType}
+                    onVoucherTypeChange={setVoucherType}
+                    showFullDetails={showFullDetails}
+                    onShowFullDetailsChange={setShowFullDetails}
+                    onExportPDF={exportToPDF}
+                    onExportExcel={exportToExcel}
+                />
 
                 {/* Edit Transaction Modal */}
                 <EditTransactionModal 

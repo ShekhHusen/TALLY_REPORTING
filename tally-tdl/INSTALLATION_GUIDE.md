@@ -4,6 +4,40 @@ Yeh guide TallyPrime me **Web Reporting Connector (TDL)** ko kisi bhi computer a
 
 ---
 
+## ⚡ Sabse Aasaan Setup: `JBTTallyConnector.exe` (recommended)
+
+Ek hi file. Node.js, npm, Git ya folder path — kuch nahi chahiye.
+
+1. `JBTTallyConnector.exe` Tally wale computer pe copy karo aur **double-click** karo.
+   - Windows "protected your PC" dikhaye to **More info → Run anyway** (file signed nahi hai).
+   - `tally.ini` Program Files me hota hai, isliye Windows ek baar **"Yes"** (admin) poochega.
+2. Setup khud karta hai:
+   - `%LOCALAPPDATA%\JBTTallyConnector` me install (admin ki zaroorat nahi)
+   - Har TallyPrime ke `tally.ini` me TDL load + `Client Server=Both` + port 9000 (pehle `tally.ini.jbt-backup` banata hai)
+   - Windows start hote hi connector chalu, Start menu + Desktop shortcut "JBT Tally Connector"
+   - Cloudflare internet access + **pairing code** — status page browser me khul jata hai
+3. TallyPrime khula tha to **ek baar band karke dobara kholo** (TDL load hone ke liye).
+4. Doosre device pe web app → Tally Sync → Settings me pairing code ek baar daalo.
+
+Roz ka kaam: kuch nahi. PC on, Tally khula → web app connected.
+
+| Kaam | Kaise |
+|---|---|
+| Status / pairing code dekhna | Start menu → **JBT Tally Connector** (ya `http://localhost:3001`) |
+| Update | Naya `JBTTallyConnector.exe` double-click (pairing code wahi rehta hai) |
+| Hatana | Settings → Apps → **JBT Tally Connector** → Uninstall |
+| Log | `%LOCALAPPDATA%\JBTTallyConnector\connector.log` |
+
+Connector sirf isi PC (`127.0.0.1`) pe sunta hai, isliye Windows Firewall popup nahi aata; bahar ke devices Cloudflare tunnel se aate hain. Office Wi-Fi URL chahiye to `%LOCALAPPDATA%\JBTTallyConnector\proxy-remote.json` me `"lanAccess": true` likho.
+
+**Ek waqt me ek Tally PC:** sab PC ek hi Firebase field me apna tunnel URL likhte hain, aur har PC ka pairing code alag hota hai.
+
+**Exe banana (developer):** `cd tally-proxy` → `npm install` → `npm run build:exe` → `tally-proxy/dist/JBTTallyConnector.exe` (~105 MB, git me commit nahi hota — Google Drive / GitHub Release se share karo).
+
+Neeche ka manual setup (Node.js + folders) sirf development ke liye hai.
+
+---
+
 ## 🌟 Dual Path Configuration (TDL & Proxy Kahi Bhi Ho Sakte Hain)
 
 Ab aap Tally ke andar hi **dono paths** alag-alag specify kar sakte hain:
@@ -35,7 +69,7 @@ One-time checklist (har PC par ek baar):
 Live site HTTPS par hai, isliye browser doosre PC se `http://192.168.x.x` par jaane nahi deta. Iska hal **Cloudflare tunnel** hai:
 
 1. Proxy start hote hi `cloudflared` chalata hai. Agar wo install nahi hai, to pehli baar Cloudflare ki official GitHub release se `tally-proxy\bin\cloudflared.exe` khud download ho jata hai.
-2. Tunnel ek HTTPS URL deta hai (`https://xxxx.trycloudflare.com`). Proxy ise Firestore (`system/metadata.tallyTunnelUrl`) me daal deta hai.
+2. Tunnel ek HTTPS URL deta hai (`https://xxxx.trycloudflare.com`). Naya URL internet pe chalne lage (aam taur pe 1–2 minute, status: "Getting ready"), tabhi proxy ise Firestore (`system/metadata.tallyTunnelUrl`) me daalta hai. Proxy band hone pe (Ctrl+C, `--stop`, update, uninstall) URL Firestore se hata diya jata hai; bijli jaane jaise achanak band hone pe agli start pe hatta hai.
 3. Doosre devices par web app ye URL Firestore se khud utha leta hai. Proxy restart hone par URL badal jata hai, phir bhi devices naya URL apne aap pakad lete hain.
 
 **Har naye device par sirf ek baar:**

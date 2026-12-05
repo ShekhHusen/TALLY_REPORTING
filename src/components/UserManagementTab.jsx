@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { db } from '../firebase';
 import { collection, getDocs, doc, updateDoc, setDoc, deleteDoc, query } from 'firebase/firestore';
+import { getDocsCached, CACHE_KEYS } from '../utils/firestoreCache';
 import {
     Users, 
     X, 
@@ -106,7 +107,7 @@ export default function UserManagementTab({ updateTrigger, currentUser }) {
         setLoading(true);
         try {
             // Fetch accounts for account restriction dropdown
-            const accSnap = await getDocs(query(collection(db, 'accounts')));
+            const accSnap = await getDocsCached(collection(db, 'accounts'), CACHE_KEYS.accounts);
             const nameMap = new Map();
             accSnap.forEach(d => {
                 const name = d.data().name ? d.data().name.trim() : '';

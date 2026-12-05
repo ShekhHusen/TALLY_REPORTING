@@ -29,6 +29,8 @@ import { db } from '../firebase';
 import { doc, setDoc } from 'firebase/firestore';
 import { fetchFiscalYears, getCurrentFYObject } from '../utils/fiscalYear';
 import TallyFirestorePushModal from './TallyFirestorePushModal';
+import TallyCompareView from './TallyCompareView';
+import { executeFirestorePush } from '../utils/tallyFirestorePush';
 import {
     RefreshCw, Wifi, WifiOff, Loader2, Building2, Search,
     ChevronDown, ChevronUp, Trash2, HardDrive, Download,
@@ -36,10 +38,22 @@ import {
     ChevronLeft, ChevronRight, Zap, Filter, RotateCcw,
     BarChart3, Radio, Activity, Clock, Sparkles,
     Settings, LayoutDashboard, ShieldCheck, X,
-    Copy, Check, Power, UploadCloud
+    Copy, Check, Power, UploadCloud, GitCompareArrows
 } from 'lucide-react';
 
 const PREVIEW_PAGE_SIZE = 50;
+
+// Cloudflare tunnel states reported by the proxy's /health
+const REMOTE_STATUS_LABELS = {
+    online: 'Online',
+    verifying: 'Getting ready',
+    starting: 'Starting',
+    restarting: 'Reconnecting',
+    downloading: 'Downloading',
+    disabled: 'Off',
+    stopped: 'Stopped',
+    error: 'Error',
+};
 
 // Pure formatters
 const fmtTs = (ts) => {
@@ -207,6 +221,14 @@ export default function TallySyncTab({ currentUser, setUpdateTrigger }) {
     // Derived: active FY object
     const activeFY = useMemo(() => fyOptions.find(f => f.id === selectedFYId) || null, [fyOptions, selectedFYId]);
 
+    // Latest values for the live-push loop without restarting its timer
+    const activeFYRef = useRef(activeFY);
+    const currentUserRef = useRef(currentUser);
+    const setUpdateTriggerRef = useRef(setUpdateTrigger);
+    useEffect(() => { activeFYRef.current = activeFY; }, [activeFY]);
+    useEffect(() => { currentUserRef.current = currentUser; }, [currentUser]);
+    useEffect(() => { setUpdateTriggerRef.current = setUpdateTrigger; }, [setUpdateTrigger]);
+
     // ── TDL Status Monitor & Incremental Auto-Push Engine ──
     useEffect(() => {
         saveAutoSyncSettings(autoSyncEnabled, autoSyncInterval);
@@ -278,21 +300,46 @@ export default function TallySyncTab({ currentUser, setUpdateTrigger }) {
                     const updated = getCachedTransactions();
                     setTransactionsData(updated.data || []);
 
+                    // Live Push: save new / changed / cancelled vouchers to Firebase now
+                    // (same pipeline as the "Push to Firebase" button and the Import tab)
+                    let pushState = 'local';
+                    let pushError = '';
+                    const fy = activeFYRef.current;
+                    if (fy) {
+                        try {
+                            await executeFirestorePush({ transactions: vouchers, activeFY: fy, currentUser: currentUserRef.current });
+                            pushState = 'pushed';
+                            if (setUpdateTriggerRef.current) setUpdateTriggerRef.current(prev => prev + 1);
+                        } catch (pushErr) {
+                            // "No valid transactions" = vouchers dated outside the selected FY
+                            pushState = /No valid transactions/i.test(pushErr.message) ? 'outside-fy' : 'failed';
+                            pushError = pushErr.message;
+                            console.warn('[Live Push] Firebase push failed:', pushErr.message);
+                        }
+                    }
+
                     // Trigger toast
                     const primary = vouchers[0];
+                    const isCancelled = vouchers.length === 1 && primary.isCancelled;
                     const isNew = mergeResult.createdCount > 0;
-                    const actionWord = isNew ? 'Created' : 'Altered';
+                    const actionWord = isCancelled ? 'Cancelled' : (isNew ? 'Created' : 'Altered');
+                    const pushNote = {
+                        pushed: 'Saved to Firebase',
+                        local: 'Fetched — select a Fiscal Year to push',
+                        'outside-fy': 'Fetched — outside selected Fiscal Year, not pushed',
+                        failed: `Fetched — Firebase push failed, use "Push to Firebase"${pushError ? ` (${pushError})` : ''}`,
+                    }[pushState];
                     const title = vouchers.length === 1
                         ? `Voucher ${actionWord}: ${primary.type} #${primary.voucherNo || primary.voucherNumber || ''}`
-                        : `${vouchers.length} Vouchers Auto-Pushed!`;
-                    const details = `${primary.partyLedger ? primary.partyLedger + ' · ' : ''}₹${fmtCur(primary.debitAmount || primary.creditAmount || primary.amount)} (${actionWord} in Tally)`;
+                        : `${vouchers.length} Vouchers ${pushState === 'pushed' ? 'Pushed to Firebase' : 'Synced from Tally'}`;
+                    const details = `${primary.partyLedger ? primary.partyLedger + ' · ' : ''}₹${fmtCur(primary.debitAmount || primary.creditAmount || primary.amount)} (${actionWord} in Tally) · ${pushNote}`;
 
                     if (toastTimeoutRef.current) clearTimeout(toastTimeoutRef.current);
                     setLiveToast({
                         id: Date.now(),
                         title,
                         details,
-                        type: isNew ? 'created' : 'altered',
+                        type: pushState === 'failed' ? 'altered' : (isNew ? 'created' : 'altered'),
                         count: vouchers.length,
                         timestamp: new Date().toLocaleTimeString(),
                         txn: primary,
@@ -435,7 +482,7 @@ export default function TallySyncTab({ currentUser, setUpdateTrigger }) {
     // ── Table Filtering & Pagination Logic ──
     const uniqueVoucherTypes = useMemo(() => {
         const s = new Set();
-        transactionsData.forEach(t => { if (t.type) s.add(t.type); });
+        transactionsData.forEach(t => { if (t.type && !t.isCancelled) s.add(t.type); });
         return Array.from(s).sort();
     }, [transactionsData]);
 
@@ -485,7 +532,8 @@ export default function TallySyncTab({ currentUser, setUpdateTrigger }) {
         const term = (tableSearch || '').toLowerCase().trim();
 
         if (activeSubTab === 'transactions') {
-            let res = transactionsData;
+            // Cancelled vouchers stay in the cache (so a push can remove saved copies) but aren't listed
+            let res = transactionsData.filter(t => !t.isCancelled);
             if (term) {
                 res = res.filter(t =>
                     (t.debitAccount || '').toLowerCase().includes(term) ||
@@ -663,13 +711,14 @@ export default function TallySyncTab({ currentUser, setUpdateTrigger }) {
     }, [itemsData]);
 
     const txnStats = useMemo(() => {
-        if (!transactionsData || transactionsData.length === 0) return null;
+        const activeTxns = (transactionsData || []).filter(t => !t.isCancelled);
+        if (activeTxns.length === 0) return null;
         const types = {};
         let totalDebit = 0, totalCredit = 0, minDate = '', maxDate = '';
         const uniqueAccounts = new Set();
         const monthlyVolume = {};
 
-        transactionsData.forEach(t => {
+        activeTxns.forEach(t => {
             const tp = t.type || 'Unknown';
             types[tp] = (types[tp] || 0) + 1;
             totalDebit += parseFloat(t.debitAmount || t.amount || 0);
@@ -687,7 +736,7 @@ export default function TallySyncTab({ currentUser, setUpdateTrigger }) {
         });
         const sortedTypes = Object.entries(types).sort((a, b) => b[1] - a[1]);
         const sortedMonths = Object.entries(monthlyVolume).sort((a, b) => a[0].localeCompare(b[0]));
-        return { total: transactionsData.length, types: sortedTypes, totalDebit, totalCredit, minDate, maxDate, uniqueAccounts: uniqueAccounts.size, monthlyVolume: sortedMonths };
+        return { total: activeTxns.length, types: sortedTypes, totalDebit, totalCredit, minDate, maxDate, uniqueAccounts: uniqueAccounts.size, monthlyVolume: sortedMonths };
     }, [transactionsData]);
 
     // ════════════════════════════════════════════════════════
@@ -960,6 +1009,19 @@ export default function TallySyncTab({ currentUser, setUpdateTrigger }) {
                             >
                                 <BarChart3 className="w-3.5 h-3.5" />
                                 <span>Analytics</span>
+                            </button>
+
+                            <button
+                                type="button"
+                                onClick={() => handleSubTabChange('compare')}
+                                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-extrabold transition-all cursor-pointer ${
+                                    activeSubTab === 'compare'
+                                        ? 'bg-blue-600 text-white shadow-xs'
+                                        : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                                }`}
+                            >
+                                <GitCompareArrows className="w-3.5 h-3.5" />
+                                <span>Compare</span>
                             </button>
                         </div>
 
@@ -2061,6 +2123,22 @@ export default function TallySyncTab({ currentUser, setUpdateTrigger }) {
                     )}
 
                     {/* ───────────────────────────────────────────────────────── */}
+                    {/* SUB-TAB 6: COMPARE BALANCES WITH TALLY                    */}
+                    {/* ───────────────────────────────────────────────────────── */}
+                    {activeSubTab === 'compare' && (
+                        <TallyCompareView
+                            connected={connectionStatus === 'connected'}
+                            companyName={selectedCompany}
+                            tallyUrl={tallyUrl}
+                            fyOptions={fyOptions}
+                            selectedFYId={selectedFYId}
+                            onSelectFY={setSelectedFYId}
+                            currentUser={currentUser}
+                            onDataChanged={() => setUpdateTrigger && setUpdateTrigger(prev => prev + 1)}
+                        />
+                    )}
+
+                    {/* ───────────────────────────────────────────────────────── */}
                     {/* SUB-TAB 5: DEEP DATA ANALYTICS & CACHE INSIGHTS           */}
                     {/* ───────────────────────────────────────────────────────── */}
                     {activeSubTab === 'analytics' && (
@@ -2309,7 +2387,7 @@ export default function TallySyncTab({ currentUser, setUpdateTrigger }) {
                                             <span className={`text-[10px] font-black px-2 py-0.5 rounded-full ${
                                                 remote.status === 'online' ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-200 text-slate-600'
                                             }`}>
-                                                {remote.status === 'online' ? 'Online' : remote.status}
+                                                {REMOTE_STATUS_LABELS[remote.status] || remote.status}
                                             </span>
                                         )}
                                     </div>

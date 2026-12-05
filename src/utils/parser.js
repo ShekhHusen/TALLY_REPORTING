@@ -1,3 +1,5 @@
+import { buildVoucherRecord, parseTallyAmount } from './voucherRecord';
+
 export function processMaster(json) {
     const messages = Array.isArray(json.tallymessage) ? json.tallymessage : (json.tallymessage ? [json.tallymessage] : []);
     return messages
@@ -44,100 +46,61 @@ export function processMaster(json) {
         });
 }
 
+/**
+ * Transactions.json (Tally JSON export) → transaction records.
+ * Uses the same builder as the Tally Sync tab (utils/voucherRecord.js), so both
+ * sources store identical records. Cancelled/optional/deleted vouchers come back
+ * flagged `isCancelled` so the push can remove any copy saved earlier.
+ */
 export function processTransactions(json) {
     const messages = Array.isArray(json.tallymessage) ? json.tallymessage : (json.tallymessage ? [json.tallymessage] : []);
-    return messages
-        .filter(m => m.metadata && m.metadata.type === 'Voucher' && !m.iscancelled && !m.isdeleted)
-        .map(m => {
-            const date = m.date || '';
-            const formattedDate = date ? `${date.slice(0,4)}-${date.slice(4,6)}-${date.slice(6,8)}` : '';
-            const type = m.vouchertypename || '';
-            const voucherNo = m.vouchernumber || '';
-            const narration = m.narration || '';
-            const enteredBy = m.enteredby || '';
-            
-            let debitAccounts = [];
-            let creditAccounts = [];
-            let inventory = [];
-            
-            const processEntry = (entry) => {
-                if(!entry) return;
-                const amtStr = entry.amount || "0";
-                const amt = parseFloat(amtStr);
-                if(amt === 0) return;
-                
-                const isDebit = entry.isdeemedpositive === true || (entry.isdeemedpositive !== false && amt < 0);
-                const absAmt = Math.abs(amt);
-                const ledgerName = entry.ledgername || '';
-                
-                if (isDebit) debitAccounts.push({ name: ledgerName, amount: absAmt });
-                else creditAccounts.push({ name: ledgerName, amount: absAmt });
-            };
-            
-            const toArray = (val) => Array.isArray(val) ? val : (val ? [val] : []);
-            
-            const inventoryEntries = toArray(m.allinventoryentries);
-            if (inventoryEntries.length > 0) {
-                inventoryEntries.forEach(inv => {
-                    let qty = inv.actualqty || inv.billedqty || '';
-                    inventory.push({
-                        itemName: inv.stockitemname || '',
-                        qty: qty,
-                        rate: inv.rate || '',
-                        amount: Math.abs(parseFloat(inv.amount || '0'))
-                    });
-                    
-                    const allocations = toArray(inv.accountingallocations);
-                    allocations.forEach(processEntry);
+    const toArray = (val) => Array.isArray(val) ? val : (val ? [val] : []);
+    const yes = (val) => val === true || String(val).toLowerCase() === 'yes' || String(val).toLowerCase() === 'true';
+    const deemed = (val) => (val === undefined || val === null || val === '' ? undefined : yes(val));
+    const toLine = (entry) => ({
+        name: entry.ledgername || '',
+        amount: parseTallyAmount(entry.amount),
+        deemedPositive: deemed(entry.isdeemedpositive),
+    });
+
+    const records = [];
+    messages
+        .filter(m => m.metadata && m.metadata.type === 'Voucher')
+        .forEach(m => {
+            const inventory = [];
+            const allocationLines = [];
+            toArray(m.allinventoryentries).forEach(inv => {
+                inventory.push({
+                    itemName: inv.stockitemname || '',
+                    qty: String(inv.actualqty || inv.billedqty || '').trim(),
+                    rate: inv.rate || '',
+                    amount: Math.abs(parseTallyAmount(inv.amount))
                 });
-            }
-            
-            const allLedgers = toArray(m.allledgerentries);
-            allLedgers.forEach(processEntry);
-            
-            const ledgers = toArray(m.ledgerentries);
-            ledgers.forEach(processEntry);
-            
-            // Sort by amount descending for primary account display
-            debitAccounts.sort((a, b) => b.amount - a.amount);
-            creditAccounts.sort((a, b) => b.amount - a.amount);
+                toArray(inv.accountingallocations).forEach(a => allocationLines.push(toLine(a)));
+            });
 
-            const primaryDebit = debitAccounts.length > 0 ? debitAccounts[0].name : '-';
-            const totalDebit = debitAccounts.reduce((acc, curr) => acc + curr.amount, 0);
-            
-            const primaryCredit = creditAccounts.length > 0 ? creditAccounts[0].name : '-';
-            const totalCredit = creditAccounts.reduce((acc, curr) => acc + curr.amount, 0);
+            // A voucher carries either ALLLEDGERENTRIES or LEDGERENTRIES
+            const ledgerSource = toArray(m.allledgerentries).length > 0 ? m.allledgerentries : m.ledgerentries;
+            const ledgerLines = toArray(ledgerSource).map(toLine);
 
-            // Collect all unique account names for filtering & affected account processing
-            const allDebitAccountNames = [...new Set(debitAccounts.map(a => a.name).filter(n => n))];
-            const allCreditAccountNames = [...new Set(creditAccounts.map(a => a.name).filter(n => n))];
-
-            // For fast, case-insensitive querying
-            const involvedAccountsLower = [...new Set([
-                ...allDebitAccountNames.map(n => n.toLowerCase().trim()),
-                ...allCreditAccountNames.map(n => n.toLowerCase().trim())
-            ])];
-
-            return {
-                id: m.guid || crypto.randomUUID(),
-                date: formattedDate,
-                type,
-                voucherNo,
-                debitAccount: primaryDebit,
-                debitAmount: totalDebit,
-                creditAccount: primaryCredit,
-                creditAmount: totalCredit,
-                // All individual entries for accurate per-account balance calculation
-                allDebitEntries: debitAccounts,   // [{ name, amount }, ...]
-                allCreditEntries: creditAccounts, // [{ name, amount }, ...]
-                // Unique account names for easy filtering
-                allDebitAccounts: allDebitAccountNames,
-                allCreditAccounts: allCreditAccountNames,
-                involvedAccountsLower,
+            const record = buildVoucherRecord({
+                guid: m.guid || m.remoteid || '',
+                date: m.date || '',
+                type: m.vouchertypename || '',
+                voucherNo: m.vouchernumber || '',
+                narration: m.narration || '',
+                enteredBy: m.enteredby || '',
+                partyLedger: m.partyledgername || '',
+                alterId: m.alterid,
+                masterId: m.masterid,
+                isCancelled: yes(m.iscancelled),
+                isOptional: yes(m.isoptional),
+                isDeleted: yes(m.isdeleted),
+                ledgerLines,
+                allocationLines,
                 inventory,
-                narration,
-                enteredBy
-            };
+            });
+            if (record) records.push(record);
         });
+    return records;
 }
-

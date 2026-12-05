@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { db } from '../firebase';
 import { doc, getDoc, getDocs, collection, query, where, limit, startAfter, or, deleteDoc } from 'firebase/firestore';
+import { getDocsCached, CACHE_KEYS } from '../utils/firestoreCache';
 import { fetchFiscalYears, getCurrentFYObject } from '../utils/fiscalYear';
 import TransactionTable from './TransactionTable';
 import EditTransactionModal from './EditTransactionModal';
@@ -15,11 +16,14 @@ import { calculateAccountCashFlow } from '../utils/cashFlowCalculation';
 import AccountAgingView from './AccountAgingView';
 import AccountCashFlowView from './AccountCashFlowView';
 import { isRestrictedAccountUser } from './UserManagementTab';
+import { DEFAULT_DATE_PRESET, getPresetRange, getPresetLabel, formatShortDate, isMobileViewport, sliceStatementByRange, makeRangeOpeningRow, getVoucherTypes, filterByVoucherType, sumStatementTotals } from '../utils/datePresets';
+import { DatePresetTabs, DateRangeStrip, StatementOptionsSheet, OptionsButton, VoucherTypeSelect } from './StatementControls';
 
 const formatCurrency = (num) => {
     const formatted = new Intl.NumberFormat('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(Math.abs(num) || 0);
     return `Rs. ${num < 0 ? '-' : ''}${formatted}`;
 };
+
 
 export default function AccountStatementModal({ isOpen, onClose, accountName, account = null, initialMode = 'statement', initialFY = '', currentUser }) {
     const isRestrictedUser = isRestrictedAccountUser(currentUser, accountName || account?.name);
@@ -39,26 +43,38 @@ export default function AccountStatementModal({ isOpen, onClose, accountName, ac
     const [lastVisibleTxn, setLastVisibleTxn] = useState(null);
     const [hasMoreTxns, setHasMoreTxns] = useState(false);
     const [showFullDetails, setShowFullDetails] = useState(false);
-    const [isSummaryCollapsed, setIsSummaryCollapsed] = useState(false);
+    // Mobile: account summary starts collapsed (tap the account name to expand)
+    const [isSummaryCollapsed, setIsSummaryCollapsed] = useState(isMobileViewport);
     const [editingTxn, setEditingTxn] = useState(null);
     const [isFullscreen, setIsFullscreen] = useState(false);
+    const [datePreset, setDatePreset] = useState(DEFAULT_DATE_PRESET);
+    const [voucherType, setVoucherType] = useState('all');
+    const [optionsOpen, setOptionsOpen] = useState(false); // mobile options sheet
 
-    // Reset fullscreen when modal closes and listen for Escape key to exit fullscreen
+    // Reset per-open UI state; exit fullscreen when the modal closes
     useEffect(() => {
-        if (!isOpen) {
+        if (isOpen) {
+            setDatePreset(DEFAULT_DATE_PRESET);
+            setVoucherType('all');
+            setIsSummaryCollapsed(isMobileViewport());
+        } else {
             setIsFullscreen(false);
+            setOptionsOpen(false);
         }
     }, [isOpen]);
 
     useEffect(() => {
         const handleKeyDown = (e) => {
-            if (e.key === 'Escape' && isFullscreen) {
+            if (e.key !== 'Escape') return;
+            if (optionsOpen) {
+                setOptionsOpen(false);
+            } else if (isFullscreen) {
                 setIsFullscreen(false);
             }
         };
         window.addEventListener('keydown', handleKeyDown);
         return () => window.removeEventListener('keydown', handleKeyDown);
-    }, [isFullscreen]);
+    }, [isFullscreen, optionsOpen]);
 
     // --- Interest Calculation State ---
     const [viewMode, setViewMode] = useState(() => (isRestrictedUser ? 'statement' : (initialMode || 'statement')));
@@ -188,7 +204,7 @@ export default function AccountStatementModal({ isOpen, onClose, accountName, ac
                     : (account?.id ? [account.id] : []);
 
                 if (!foundAcc) {
-                    const snap = await getDocs(collection(db, 'accounts'));
+                    const snap = await getDocsCached(collection(db, 'accounts'), CACHE_KEYS.accounts);
                     snap.forEach(d => {
                         const dName = (d.data().name || '').trim().toLowerCase();
                         if (dName === lowerName) {
@@ -365,8 +381,31 @@ export default function AccountStatementModal({ isOpen, onClose, accountName, ac
         });
     }, [transactions, fyData, accountName]);
 
+    // --- Date range preset (Statement view) ---
+    // Running balances are always computed over the full selected FYs, so a range's
+    // opening balance = FY opening + everything before the range start.
+    const dateRange = useMemo(() => getPresetRange(datePreset), [datePreset]);
+
+    const statementRange = useMemo(() => {
+        if (!dateRange) return null;
+        return sliceStatementByRange(processedTransactions, fyData?.openingBalance, fyData?.openingBalanceType, dateRange);
+    }, [dateRange, processedTransactions, fyData]);
+
+    // Voucher type filter (choices from all selected FYs; row balances stay the real ledger balance)
+    const statementVoucherTypes = useMemo(() => {
+        const types = getVoucherTypes(processedTransactions);
+        return voucherType !== 'all' && !types.includes(voucherType) ? [...types, voucherType] : types;
+    }, [processedTransactions, voucherType]);
+
+    // Transactions shown/exported in the Statement view
+    const rangeTransactions = statementRange ? statementRange.rows : processedTransactions;
+    const statementTransactions = useMemo(() => filterByVoucherType(rangeTransactions, voucherType), [rangeTransactions, voucherType]);
+
+    const datePresetLabel = getPresetLabel(datePreset);
+
     // Opening Balance row for Statement table display
     const openingBalanceRow = useMemo(() => {
+        if (statementRange) return makeRangeOpeningRow(statementRange.openingSigned, dateRange);
         const ob = parseFloat(fyData?.openingBalance || 0);
         if (ob <= 0) return null;
         const obType = fyData?.openingBalanceType || 'Dr';
@@ -387,30 +426,24 @@ export default function AccountStatementModal({ isOpen, onClose, accountName, ac
             narration: '',
             enteredBy: '-',
         };
-    }, [fyData, earliestSelectedFY]);
+    }, [fyData, earliestSelectedFY, statementRange, dateRange]);
 
     // Combined display list with OB row prepended (used for Statement table only, NOT interest calc)
     const displayTransactions = useMemo(() => {
-        if (!openingBalanceRow) return processedTransactions;
-        return [openingBalanceRow, ...processedTransactions];
-    }, [openingBalanceRow, processedTransactions]);
+        if (!openingBalanceRow) return statementTransactions;
+        return [openingBalanceRow, ...statementTransactions];
+    }, [openingBalanceRow, statementTransactions]);
 
     // Live computed totals and closing balance for Statement View
     const computedTotals = useMemo(() => {
-        if (processedTransactions.length > 0) {
-            let deb = 0;
-            let cred = 0;
-            processedTransactions.forEach(t => {
-                deb += t.accountDebitAmt || 0;
-                cred += t.accountCreditAmt || 0;
-            });
-            return { totalDebit: deb, totalCredit: cred };
+        if (statementRange || voucherType !== 'all' || statementTransactions.length > 0) {
+            return sumStatementTotals(statementTransactions);
         }
         return {
             totalDebit: parseFloat(fyData?.totalDebit || 0),
             totalCredit: parseFloat(fyData?.totalCredit || 0)
         };
-    }, [processedTransactions, fyData]);
+    }, [statementTransactions, statementRange, voucherType, fyData]);
 
     const computedClosingBalance = useMemo(() => {
         if (processedTransactions.length > 0) {
@@ -435,6 +468,17 @@ export default function AccountStatementModal({ isOpen, onClose, accountName, ac
             type: fyData?.openingBalanceType || (ob > 0 ? 'Dr' : '')
         };
     }, [processedTransactions, fyData, latestFyData]);
+
+    // Opening/closing shown in the Statement summary + exports (follows the date preset)
+    const statementOpening = useMemo(() => {
+        if (statementRange) return statementRange.opening;
+        return {
+            amount: parseFloat(fyData?.openingBalance || 0),
+            type: fyData?.openingBalanceType || ''
+        };
+    }, [statementRange, fyData]);
+
+    const statementClosingBalance = statementRange ? statementRange.closing : computedClosingBalance;
 
     // Initialize selectedTxnIds and interestStartDate when processedTransactions change
     useEffect(() => {
@@ -568,6 +612,7 @@ export default function AccountStatementModal({ isOpen, onClose, accountName, ac
         if (!accountName) return;
         const docPDF = new jsPDF();
         const fyName = selectedFYNames;
+        const safeFYFile = selectedFYs.length === 0 || selectedFYs.length === fyOptions.length ? 'All_FY' : selectedFYs.join('_');
 
         if (viewMode === 'interest') {
             // Interest Calculation PDF
@@ -689,21 +734,26 @@ export default function AccountStatementModal({ isOpen, onClose, accountName, ac
             return;
         }
 
-        // Standard Statement PDF
-        const displayBalance = fyData || { openingBalance: 0, openingBalanceType: '', closingBalance: 0, closingBalanceType: '' };
+        // Standard Statement PDF (follows the date range preset)
         docPDF.setFontSize(14);
         docPDF.text(`Ledger Account Statement (${fyName})`, 14, 15);
-        
+
         docPDF.setFontSize(10);
         docPDF.text(`Account Name: ${accountName}`, 14, 22);
         docPDF.text(`Account Group: ${accountData?.group || 'N/A'}`, 14, 28);
-        docPDF.text(`Opening Balance: ${displayBalance.openingBalance || 0} ${displayBalance.openingBalanceType || ''}`, 130, 22);
-        docPDF.text(`Closing Balance: ${displayBalance.closingBalance || 0} ${displayBalance.closingBalanceType || ''}`, 130, 28);
-        
+        docPDF.text(`Opening Balance: ${formatCurrency(statementOpening.amount)} ${statementOpening.type}`, 130, 22);
+        docPDF.text(`Closing Balance: ${formatCurrency(statementClosingBalance.amount)} ${statementClosingBalance.type}`, 130, 28);
+        if (dateRange) {
+            docPDF.text(`Period: ${datePresetLabel} (${dateRange.start} to ${dateRange.end})`, 14, 34);
+        }
+        if (voucherType !== 'all') {
+            docPDF.text(`Voucher Type: ${voucherType}`, dateRange ? 130 : 14, 34);
+        }
+
         const tableColumn = ["Date", "Particulars", "Vch Type", "Vch No", "Debit", "Credit", "Balance"];
         const tableRows = [];
 
-        processedTransactions.forEach(t => {
+        statementTransactions.forEach(t => {
             const isDebit = t.accountDebitAmt > 0 || (t.accountCreditAmt === 0 && (
                 (t.debitAccount && t.debitAccount.toLowerCase() === accountName.toLowerCase()) ||
                 (t.allDebitAccounts && t.allDebitAccounts.some(n => n.toLowerCase() === accountName.toLowerCase()))
@@ -729,13 +779,13 @@ export default function AccountStatementModal({ isOpen, onClose, accountName, ac
         autoTable(docPDF, {
             head: [tableColumn],
             body: tableRows,
-            startY: 35,
+            startY: (dateRange || voucherType !== 'all') ? 40 : 35,
             styles: { fontSize: 8, cellPadding: 2, overflow: 'linebreak' },
             margin: { left: 14, right: 14 }
         });
 
-        const safeFYFile = selectedFYs.length === 0 || selectedFYs.length === fyOptions.length ? 'All_FY' : selectedFYs.join('_');
-        docPDF.save(`${accountName}_Statement_${safeFYFile}.pdf`);
+        const rangeSuffix = (dateRange ? `_${dateRange.start}_to_${dateRange.end}` : '') + (voucherType !== 'all' ? `_${voucherType.replace(/[^a-zA-Z0-9]/g, '_')}` : '');
+        docPDF.save(`${accountName}_Statement_${safeFYFile}${rangeSuffix}.pdf`);
     };
 
     // --- Excel Export ---
@@ -744,6 +794,7 @@ export default function AccountStatementModal({ isOpen, onClose, accountName, ac
         const fyName = selectedFYs.length === 0 || selectedFYs.length === fyOptions.length 
             ? 'All_FY' 
             : fyOptions.filter(f => selectedFYs.includes(f.id)).map(f => f.name.replace(/[^a-zA-Z0-9]/g, '_')).join('_');
+        const safeFYFile = fyName;
 
         if (viewMode === 'interest') {
             const formattedData = interestResult.rows.map(r => ({
@@ -817,7 +868,7 @@ export default function AccountStatementModal({ isOpen, onClose, accountName, ac
             return;
         }
 
-        const formattedData = processedTransactions.map(t => {
+        const formattedData = statementTransactions.map(t => {
             const isDebit = t.accountDebitAmt > 0 || (t.accountCreditAmt === 0 && (
                 (t.debitAccount && t.debitAccount.toLowerCase() === accountName.toLowerCase()) ||
                 (t.allDebitAccounts && t.allDebitAccounts.some(n => n.toLowerCase() === accountName.toLowerCase()))
@@ -840,7 +891,8 @@ export default function AccountStatementModal({ isOpen, onClose, accountName, ac
         const worksheet = XLSX.utils.json_to_sheet(formattedData);
         const workbook = XLSX.utils.book_new();
         XLSX.utils.book_append_sheet(workbook, worksheet, "Statement");
-        XLSX.writeFile(workbook, `${accountName}_Statement_${fyName}.xlsx`);
+        const rangeSuffix = (dateRange ? `_${dateRange.start}_to_${dateRange.end}` : '') + (voucherType !== 'all' ? `_${voucherType.replace(/[^a-zA-Z0-9]/g, '_')}` : '');
+        XLSX.writeFile(workbook, `${accountName}_Statement_${fyName}${rangeSuffix}.xlsx`);
     };
 
     const handleDeleteAccount = async () => {
@@ -896,15 +948,6 @@ export default function AccountStatementModal({ isOpen, onClose, accountName, ac
 
     if (!isOpen) return null;
 
-    const displayBalance = fyData || {
-        openingBalance: 0,
-        openingBalanceType: '',
-        totalDebit: 0,
-        totalCredit: 0,
-        closingBalance: 0,
-        closingBalanceType: ''
-    };
-
     return (
         <div className={`fixed inset-0 z-50 flex items-center justify-center transition-all duration-150 ${
             isFullscreen ? 'p-0 bg-black/70' : 'p-4 sm:p-6 bg-black/40 backdrop-blur-sm'
@@ -921,8 +964,9 @@ export default function AccountStatementModal({ isOpen, onClose, accountName, ac
                         <div className="flex items-center gap-2 sm:gap-3 flex-wrap">
 
                             {/* Mode Switcher Tabs */}
+                            {/* Mobile: reports live in the Options sheet */}
                             {!isRestrictedUser ? (
-                                <div className="flex items-center bg-slate-100 p-0.5 rounded-lg border border-slate-200/80 shrink-0">
+                                <div className="hidden md:flex items-center bg-slate-100 p-0.5 rounded-lg border border-slate-200/80 shrink-0">
                                     <button
                                         type="button"
                                         onClick={() => setViewMode('statement')}
@@ -972,7 +1016,7 @@ export default function AccountStatementModal({ isOpen, onClose, accountName, ac
                                     </button>
                                 </div>
                             ) : (
-                                <div className="flex items-center px-3 py-1.5 bg-indigo-50 text-indigo-700 rounded-lg text-xs sm:text-sm font-bold border border-indigo-200/60 shadow-2xs">
+                                <div className="hidden md:flex items-center px-3 py-1.5 bg-indigo-50 text-indigo-700 rounded-lg text-xs sm:text-sm font-bold border border-indigo-200/60 shadow-2xs">
                                     Statement
                                 </div>
                             )}
@@ -1044,11 +1088,21 @@ export default function AccountStatementModal({ isOpen, onClose, accountName, ac
                                     </div>
                                 )}
                             </div>
+
+                            {/* Date range presets (desktop/tablet; mobile uses the Options sheet) */}
+                            {viewMode === 'statement' && (
+                                <DatePresetTabs value={datePreset} onChange={setDatePreset} className="hidden md:flex" />
+                            )}
+                            {viewMode === 'statement' && (
+                                <VoucherTypeSelect voucherTypes={statementVoucherTypes} value={voucherType} onChange={setVoucherType} className="hidden md:block" />
+                            )}
                         </div>
 
                         <div className="flex items-center gap-2 sm:gap-3">
+                            {/* Mobile: one button opens reports, date range, details and exports */}
+                            <OptionsButton onClick={() => setOptionsOpen(true)} expanded={optionsOpen} />
                             {viewMode === 'statement' && (
-                                <label className="flex items-center gap-1.5 sm:gap-2 text-xs sm:text-sm font-semibold text-slate-600 cursor-pointer hover:text-slate-900 transition-colors">
+                                <label className="hidden md:flex items-center gap-1.5 sm:gap-2 text-xs sm:text-sm font-semibold text-slate-600 cursor-pointer hover:text-slate-900 transition-colors">
                                     <input
                                         type="checkbox"
                                         checked={showFullDetails}
@@ -1060,7 +1114,7 @@ export default function AccountStatementModal({ isOpen, onClose, accountName, ac
                             )}
                             <button
                                 onClick={exportToPDF}
-                                className="flex items-center justify-center w-8 h-8 sm:w-auto sm:px-3 sm:py-1.5 gap-1.5 bg-rose-100 hover:bg-rose-200 text-rose-700 rounded-lg text-sm font-bold transition-colors shrink-0 cursor-pointer"
+                                className="hidden md:flex items-center justify-center w-8 h-8 sm:w-auto sm:px-3 sm:py-1.5 gap-1.5 bg-rose-100 hover:bg-rose-200 text-rose-700 rounded-lg text-sm font-bold transition-colors shrink-0 cursor-pointer"
                                 title="Export PDF"
                             >
                                 <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2.5}><path strokeLinecap="round" strokeLinejoin="round" d="M12 10v6m0 0l-3-3m3 3l3-3m2 8H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" /></svg>
@@ -1068,7 +1122,7 @@ export default function AccountStatementModal({ isOpen, onClose, accountName, ac
                             </button>
                             <button
                                 onClick={exportToExcel}
-                                className="flex items-center justify-center w-8 h-8 sm:w-auto sm:px-3 sm:py-1.5 gap-1.5 bg-emerald-100 hover:bg-emerald-200 text-emerald-700 rounded-lg text-sm font-bold transition-colors shrink-0 cursor-pointer"
+                                className="hidden md:flex items-center justify-center w-8 h-8 sm:w-auto sm:px-3 sm:py-1.5 gap-1.5 bg-emerald-100 hover:bg-emerald-200 text-emerald-700 rounded-lg text-sm font-bold transition-colors shrink-0 cursor-pointer"
                                 title="Export Excel"
                             >
                                 <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2.5}><path strokeLinecap="round" strokeLinejoin="round" d="M9 17v-2m3 2v-4m3 4v-6m2 10H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" /></svg>
@@ -1181,19 +1235,19 @@ export default function AccountStatementModal({ isOpen, onClose, accountName, ac
                             <div className="bg-gradient-to-br from-indigo-50 to-indigo-100/50 border border-indigo-200/60 rounded-xl p-4 flex flex-col justify-between shadow-xs relative overflow-hidden h-full">
                                 <div className="relative z-10 flex justify-between items-end mb-2">
                                     <div className="text-[11px] font-bold text-slate-500 uppercase tracking-wider flex items-center gap-1.5">
-                                        Opening{earliestSelectedFY?.name ? ` (${earliestSelectedFY.name})` : ''}
+                                        Opening{dateRange ? ` (${formatShortDate(dateRange.start)})` : (earliestSelectedFY?.name ? ` (${earliestSelectedFY.name})` : '')}
                                     </div>
                                     <div className="text-sm font-semibold text-slate-600">
-                                        {formatCurrency(displayBalance.openingBalance)} <span className="text-xs font-normal ml-0.5">{displayBalance.openingBalanceType}</span>
+                                        {formatCurrency(statementOpening.amount)} <span className="text-xs font-normal ml-0.5">{statementOpening.type}</span>
                                     </div>
                                 </div>
                                 <div className="w-full h-px bg-indigo-200/50 mb-2 relative z-10"></div>
                                 <div className="relative z-10 flex flex-col items-start mt-auto">
                                     <div className="text-[11px] font-bold text-indigo-600 uppercase tracking-wider mb-0.5 flex items-center gap-1.5">
-                                        <div className="w-1.5 h-1.5 rounded-full bg-indigo-500 shadow-[0_0_8px_rgba(99,102,241,0.8)]"></div> Closing{latestSelectedFY?.name ? ` (${latestSelectedFY.name})` : ''}
+                                        <div className="w-1.5 h-1.5 rounded-full bg-indigo-500 shadow-[0_0_8px_rgba(99,102,241,0.8)]"></div> Closing{dateRange ? ` (${formatShortDate(dateRange.end)})` : (latestSelectedFY?.name ? ` (${latestSelectedFY.name})` : '')}
                                     </div>
                                     <div className="text-xl font-black text-indigo-950 tracking-tight leading-none mt-1">
-                                        {formatCurrency(computedClosingBalance.amount)} <span className="text-sm font-bold text-indigo-600 ml-0.5">{computedClosingBalance.type}</span>
+                                        {formatCurrency(statementClosingBalance.amount)} <span className="text-sm font-bold text-indigo-600 ml-0.5">{statementClosingBalance.type}</span>
                                     </div>
                                 </div>
                             </div>
@@ -1402,7 +1456,16 @@ export default function AccountStatementModal({ isOpen, onClose, accountName, ac
                     {viewMode === 'statement' ? (
                         /* Standard Statement View */
                         <>
-                            <TransactionTable 
+                            <DateRangeStrip
+                                preset={datePreset}
+                                range={dateRange}
+                                fallbackLabel={selectedFYNames}
+                                count={statementTransactions.length}
+                                loading={loadingTxns}
+                                voucherType={voucherType}
+                                onShowAll={() => { setDatePreset('all'); setVoucherType('all'); }}
+                            />
+                            <TransactionTable
                                 transactions={displayTransactions} 
                                 showFullDetails={showFullDetails} 
                                 isStatementView={true} 
@@ -1641,9 +1704,32 @@ export default function AccountStatementModal({ isOpen, onClose, accountName, ac
                     onClose={() => setEditingTxn(null)} 
                     transaction={editingTxn} 
                     currentUser={currentUser} 
-                    onSaveSuccess={handleTransactionSaved} 
+                    onSaveSuccess={handleTransactionSaved}
                 />
             </div>
+
+            {/* Mobile Options sheet: reports, date range, full details, exports */}
+            <StatementOptionsSheet
+                open={optionsOpen}
+                onClose={() => setOptionsOpen(false)}
+                reports={isRestrictedUser ? [] : [
+                    { id: 'statement', label: 'Statement', Icon: FileText },
+                    { id: 'aging', label: 'Aging Report', Icon: Clock },
+                    { id: 'cashflow', label: 'Cash Flow', Icon: TrendingUp },
+                    { id: 'interest', label: 'Interest', Icon: Calculator },
+                ].map(r => ({ ...r, active: viewMode === r.id, onClick: () => setViewMode(r.id) }))}
+                showStatementOptions={viewMode === 'statement'}
+                datePreset={datePreset}
+                onDatePresetChange={setDatePreset}
+                rangeFallbackLabel={selectedFYNames}
+                voucherTypes={statementVoucherTypes}
+                voucherType={voucherType}
+                onVoucherTypeChange={setVoucherType}
+                showFullDetails={showFullDetails}
+                onShowFullDetailsChange={setShowFullDetails}
+                onExportPDF={exportToPDF}
+                onExportExcel={exportToExcel}
+            />
         </div>
     );
 }

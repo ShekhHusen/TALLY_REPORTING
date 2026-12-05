@@ -2,6 +2,7 @@ import React, { useState, useEffect, useMemo } from 'react';
 import { db } from '../firebase';
 import { collection, writeBatch, doc, getDocs, query, getDoc, setDoc } from 'firebase/firestore';
 import { processMaster, processTransactions } from '../utils/parser';
+import { executeFirestorePush } from '../utils/tallyFirestorePush';
 import { fetchFiscalYears, getCurrentFYObject } from '../utils/fiscalYear';
 import PushTransactionModal from './PushTransactionModal';
 import AccountDeltaModal from './AccountDeltaModal';
@@ -250,10 +251,15 @@ export default function ImportCenter({ setUpdateTrigger, currentUser }) {
                     localStorage.setItem('testImport_master_fy', JSON.stringify(activeFY));
                 } else {
                     const allParsed = processTransactions(json);
+                    // Cancelled/optional vouchers aren't shown; they're kept aside so saving
+                    // can remove any copy saved earlier.
+                    const cancelled = allParsed.filter(txn => txn.isCancelled);
+                    const active = allParsed.filter(txn => !txn.isCancelled);
                     // Filter by FY date range like actual import does
-                    const valid = allParsed.filter(txn => txn.date >= activeFY.startDate && txn.date <= activeFY.endDate);
-                    const skipped = allParsed.length - valid.length;
+                    const valid = active.filter(txn => txn.date >= activeFY.startDate && txn.date <= activeFY.endDate);
+                    const skipped = active.length - valid.length;
                     parsed = valid;
+                    if (cancelled.length > 0) parsed._cancelled = cancelled;
                     // Save to localStorage
                     localStorage.setItem('testImport_transactions', JSON.stringify(valid));
                     localStorage.setItem('testImport_transactions_fy', JSON.stringify(activeFY));
@@ -315,224 +321,17 @@ export default function ImportCenter({ setUpdateTrigger, currentUser }) {
         }
     };
 
-    const processAffectedAccounts = async (parsedTransactions, activeFY) => {
-        const affectedAccountNames = new Set();
-        parsedTransactions.forEach(t => {
-            // Use allDebitAccounts/allCreditAccounts arrays to capture ALL accounts
-            // (not just primary), important for multi-ledger journal vouchers
-            if (t.allDebitAccounts && t.allDebitAccounts.length > 0) {
-                t.allDebitAccounts.forEach(name => { if (name && name !== '-') affectedAccountNames.add(name); });
-            } else if (t.debitAccount && t.debitAccount !== '-') {
-                affectedAccountNames.add(t.debitAccount);
-            }
-            if (t.allCreditAccounts && t.allCreditAccounts.length > 0) {
-                t.allCreditAccounts.forEach(name => { if (name && name !== '-') affectedAccountNames.add(name); });
-            } else if (t.creditAccount && t.creditAccount !== '-') {
-                affectedAccountNames.add(t.creditAccount);
-            }
-        });
-
-        const snap = await getDocs(query(collection(db, 'accounts')));
-        const existingAccounts = new Map(); // lowercase name -> array of doc IDs
-        snap.forEach(d => {
-            const data = d.data();
-            const key = (data.name || '').toLowerCase().trim();
-            if (!key) return;
-            if (!existingAccounts.has(key)) {
-                existingAccounts.set(key, []);
-            }
-            existingAccounts.get(key).push(d.id);
-        });
-
-        const batchOps = [];
-        for (const accName of affectedAccountNames) {
-            const key = accName.toLowerCase().trim();
-            if (!key) continue;
-
-            if (existingAccounts.has(key)) {
-                const docIds = existingAccounts.get(key);
-                docIds.forEach(docId => {
-                    // Tag only THIS fiscal year's account subcollection as unverified
-                    batchOps.push({
-                        type: 'set',
-                        ref: doc(db, 'accounts', docId, 'fiscalYears', activeFY.id),
-                        data: {
-                            fyId: activeFY.id,
-                            fyName: activeFY.name,
-                            verifiedBy: null,
-                            verifiedAt: null
-                        },
-                        merge: true
-                    });
-                });
-            } else {
-                const newId = crypto.randomUUID();
-                // 1. Root account document
-                batchOps.push({
-                    type: 'set',
-                    ref: doc(db, 'accounts', newId),
-                    data: {
-                        id: newId,
-                        name: accName,
-                        group: '',
-                        openingBalance: 0,
-                        openingBalanceType: '',
-                        address: '',
-                        contact: '',
-                        isNewAutoCreated: true
-                    },
-                    merge: false
-                });
-                // 2. Active fiscal year subcollection document
-                batchOps.push({
-                    type: 'set',
-                    ref: doc(db, 'accounts', newId, 'fiscalYears', activeFY.id),
-                    data: {
-                        fyId: activeFY.id,
-                        fyName: activeFY.name,
-                        openingBalance: 0,
-                        openingBalanceType: '',
-                        totalDebit: 0,
-                        totalCredit: 0,
-                        closingBalance: 0,
-                        closingBalanceType: '',
-                        verifiedBy: null,
-                        verifiedAt: null
-                    },
-                    merge: false
-                });
-                // Track so other references to the same new account name in this batch don't create duplicate docs
-                existingAccounts.set(key, [newId]);
-            }
-        }
-
-        const chunks = chunkArray(batchOps, 450);
-        for (const chunk of chunks) {
-            const batch = writeBatch(db);
-            chunk.forEach(op => {
-                if (op.type === 'update') batch.update(op.ref, op.data);
-                else if (op.merge) batch.set(op.ref, op.data, { merge: true });
-                else batch.set(op.ref, op.data);
-            });
-            await batch.commit();
-        }
-
-        return { affectedAccountNames, existingAccounts };
-    };
-
-    const syncBalancesForImportedAccounts = async (parsedTransactions, activeFY) => {
-        // Step 1: Locally calculate per-account debit/credit from imported transactions
-        const accountDeltas = new Map(); // lowercase name -> { debit, credit }
-        
-        parsedTransactions.forEach(t => {
-            const debitEntries = t.allDebitEntries || [];
-            const creditEntries = t.allCreditEntries || [];
-            
-            if (debitEntries.length > 0) {
-                debitEntries.forEach(entry => {
-                    const key = (entry.name || '').toLowerCase().trim();
-                    if (!key || key === '-') return;
-                    if (!accountDeltas.has(key)) accountDeltas.set(key, { debit: 0, credit: 0 });
-                    accountDeltas.get(key).debit += parseFloat(entry.amount || 0);
-                });
-            } else if (t.debitAccount && t.debitAccount !== '-') {
-                const key = t.debitAccount.toLowerCase().trim();
-                if (key) {
-                    if (!accountDeltas.has(key)) accountDeltas.set(key, { debit: 0, credit: 0 });
-                    accountDeltas.get(key).debit += parseFloat(t.debitAmount || 0);
-                }
-            }
-            
-            if (creditEntries.length > 0) {
-                creditEntries.forEach(entry => {
-                    const key = (entry.name || '').toLowerCase().trim();
-                    if (!key || key === '-') return;
-                    if (!accountDeltas.has(key)) accountDeltas.set(key, { debit: 0, credit: 0 });
-                    accountDeltas.get(key).credit += parseFloat(entry.amount || 0);
-                });
-            } else if (t.creditAccount && t.creditAccount !== '-') {
-                const key = t.creditAccount.toLowerCase().trim();
-                if (key) {
-                    if (!accountDeltas.has(key)) accountDeltas.set(key, { debit: 0, credit: 0 });
-                    accountDeltas.get(key).credit += parseFloat(t.creditAmount || 0);
-                }
-            }
-        });
-
-        if (accountDeltas.size === 0) return 0;
-
-        // Step 2: Fetch only affected accounts from Firestore
-        const accSnap = await getDocs(collection(db, 'accounts'));
-        const affectedAccounts = [];
-        accSnap.forEach(d => {
-            const data = d.data();
-            const key = (data.name || '').toLowerCase().trim();
-            if (accountDeltas.has(key)) {
-                affectedAccounts.push({ ...data, ref: d.ref, id: d.id, key });
-            }
-        });
-
-        if (affectedAccounts.length === 0) return 0;
-
-        // Step 3: Fetch FY docs for affected accounts only
-        const fyDocs = await Promise.all(
-            affectedAccounts.map(acc => getDoc(doc(db, 'accounts', acc.id, 'fiscalYears', activeFY.id)))
-        );
-
-        const batchOps = [];
-        const fyBatchOps = [];
-
-        // Step 4: Calculate updated balances (existing + delta)
-        affectedAccounts.forEach((acc, index) => {
-            const delta = accountDeltas.get(acc.key);
-            const fyDoc = fyDocs[index];
-            const fyData = fyDoc.exists() ? fyDoc.data() : { openingBalance: 0, openingBalanceType: '' };
-            
-            const newTotalDebit = (fyData.totalDebit || 0) + delta.debit;
-            const newTotalCredit = (fyData.totalCredit || 0) + delta.credit;
-            
-            // Recalculate closing from opening + updated totals
-            const ob = parseFloat(fyData.openingBalance || 0);
-            const obSigned = fyData.openingBalanceType === 'Cr' ? -ob : ob;
-            const closingSigned = obSigned + newTotalDebit - newTotalCredit;
-            
-            let closingBalanceType = closingSigned < 0 ? 'Cr' : (closingSigned > 0 ? 'Dr' : '');
-            let closingBalance = Math.abs(closingSigned);
-            
-            batchOps.push({
-                ref: acc.ref,
-                data: { totalDebit: newTotalDebit, totalCredit: newTotalCredit, closingBalance, closingBalanceType }
-            });
-            
-            fyBatchOps.push({
-                ref: doc(db, 'accounts', acc.id, 'fiscalYears', activeFY.id),
-                data: {
-                    totalDebit: newTotalDebit,
-                    totalCredit: newTotalCredit,
-                    closingBalance,
-                    closingBalanceType,
-                    fyId: activeFY.id,
-                    fyName: activeFY.name
-                }
-            });
-        });
-
-        // Step 5: Batch write updates
-        const chunks = chunkArray(batchOps, 450);
-        for (const chunk of chunks) {
-            const batch = writeBatch(db);
-            chunk.forEach(op => batch.update(op.ref, op.data));
-            await batch.commit();
-        }
-
-        const fyChunks = chunkArray(fyBatchOps, 450);
-        for (const chunk of fyChunks) {
-            const batch = writeBatch(db);
-            chunk.forEach(op => batch.set(op.ref, op.data, { merge: true }));
-            await batch.commit();
-        }
-
-        return affectedAccounts.length;
+    /** Message after the shared push pipeline finishes. */
+    const pushResultMessage = (res) => {
+        const lines = [`Import complete for ${res.fyName}:`];
+        lines.push(`• ${res.newTransactionCount} new voucher(s) saved`);
+        if (res.updatedTransactionCount > 0) lines.push(`• ${res.updatedTransactionCount} changed voucher(s) updated (balances corrected)`);
+        if (res.unchangedCount > 0) lines.push(`• ${res.unchangedCount} already saved & unchanged (skipped)`);
+        if (res.deletedCount > 0) lines.push(`• ${res.deletedCount} cancelled voucher(s) removed`);
+        if (res.skippedCount > 0) lines.push(`• ${res.skippedCount} outside ${res.fyName} (skipped)`);
+        if (res.newAccountCount > 0) lines.push(`• ${res.newAccountCount} new account(s) auto-created`);
+        lines.push(`• ${res.syncedAccountCount} account balance(s) updated`);
+        return lines.join('\n');
     };
 
     const handleFileUpload = (e, type) => {
@@ -590,68 +389,13 @@ export default function ImportCenter({ setUpdateTrigger, currentUser }) {
                 } else {
                     setLoadingTransactions(true);
                     const parsedTransactions = processTransactions(json);
-                    
-                    // Validation: Only keep transactions within the FY range
-                    const validTransactions = parsedTransactions.filter(txn => {
-                        return txn.date >= activeFY.startDate && txn.date <= activeFY.endDate;
+                    // Same pipeline as Tally Sync: new / changed / cancelled handled, unchanged skipped
+                    const res = await executeFirestorePush({
+                        transactions: parsedTransactions,
+                        activeFY,
+                        currentUser,
                     });
-                    
-                    const invalidCount = parsedTransactions.length - validTransactions.length;
-                    
-                    if (validTransactions.length === 0) {
-                        alert(`No valid transactions found for ${activeFY.name} (${activeFY.startDate} to ${activeFY.endDate}). All ${invalidCount} were skipped.`);
-                        setLoadingTransactions(false);
-                        return;
-                    }
-                    
-                    const { affectedAccountNames, existingAccounts } = await processAffectedAccounts(validTransactions, activeFY);
-
-                    // Add involvedAccountIds to transactions before saving
-                    validTransactions.forEach(txn => {
-                        const ids = new Set();
-                        [...(txn.allDebitAccounts || []), ...(txn.allCreditAccounts || [])].forEach(name => {
-                            const key = name.toLowerCase().trim();
-                            if (existingAccounts.has(key)) {
-                                existingAccounts.get(key).forEach(id => ids.add(id));
-                            }
-                        });
-                        txn.involvedAccountIds = Array.from(ids);
-                    });
-
-                    const chunks = chunkArray(validTransactions, 450);
-                    for (const chunk of chunks) {
-                        const batch = writeBatch(db);
-                        chunk.forEach(txn => {
-                            const ref = doc(db, 'transactions', txn.id);
-                            batch.set(ref, txn);
-                        });
-                        await batch.commit();
-                    }
-                    
-                    setLoadingTransactions(true); // Ensure loading is still true
-                    const syncedCount = await syncBalancesForImportedAccounts(validTransactions, activeFY);
-
-                    let msg = `Successfully imported ${validTransactions.length} transactions.`;
-                    if (invalidCount > 0) {
-                        msg += `\nSkipped ${invalidCount} transactions that were outside the ${activeFY.name} period.`;
-                    }
-                    msg += `\n${affectedAccountNames.size} affected accounts processed.`;
-                    msg += `\n${syncedCount} account balances auto-synced.`;
-
-                    // Update system metadata with latest imported transaction date
-                    try {
-                        const txnDates = validTransactions.map(t => t.date).filter(Boolean).sort();
-                        const latestDate = txnDates[txnDates.length - 1] || new Date().toISOString().split('T')[0];
-                        await setDoc(doc(db, 'system', 'metadata'), {
-                            lastUpdatedDate: latestDate,
-                            updatedAt: new Date().toISOString(),
-                            updatedBy: currentUser?.name || 'Admin'
-                        }, { merge: true });
-                    } catch (e) {
-                        console.warn("Could not update system metadata:", e);
-                    }
-                    
-                    alert(msg);
+                    alert(pushResultMessage(res));
                     setLoadingTransactions(false);
                     setUpdateTrigger(prev => prev + 1);
                 }
@@ -682,71 +426,29 @@ export default function ImportCenter({ setUpdateTrigger, currentUser }) {
                 return txn.date >= activeFY.startDate && txn.date <= activeFY.endDate;
             });
             const invalidCount = previewData.length - validTransactions.length;
+            const cancelled = previewData._cancelled || [];
 
-            if (validTransactions.length === 0) {
+            if (validTransactions.length === 0 && cancelled.length === 0) {
                 alert(`No valid transactions found for ${activeFY.name} (${activeFY.startDate} to ${activeFY.endDate}). All ${invalidCount} were outside the FY range.`);
                 return;
             }
 
             const confirmMsg = `Are you sure you want to save ${validTransactions.length} transactions to Firestore for ${activeFY.name} (${activeFY.startDate} to ${activeFY.endDate})?` +
-                (invalidCount > 0 ? `\n\nNote: ${invalidCount} transactions outside this Fiscal Year range will be skipped.` : '');
+                (invalidCount > 0 ? `\n\nNote: ${invalidCount} transactions outside this Fiscal Year range will be skipped.` : '') +
+                (cancelled.length > 0 ? `\n\n${cancelled.length} cancelled voucher(s) will be removed if saved earlier.` : '');
             
             if (!window.confirm(confirmMsg)) return;
 
             try {
                 setSavingPreview(true);
-                setSaveStatusText('Preparing batches...');
-
-                setSaveStatusText('Processing affected accounts...');
-                const { affectedAccountNames, existingAccounts } = await processAffectedAccounts(validTransactions, activeFY);
-
-                // Add involvedAccountIds to transactions before saving
-                validTransactions.forEach(txn => {
-                    const ids = new Set();
-                    [...(txn.allDebitAccounts || []), ...(txn.allCreditAccounts || [])].forEach(name => {
-                        const key = name.toLowerCase().trim();
-                        if (existingAccounts.has(key)) {
-                            existingAccounts.get(key).forEach(id => ids.add(id));
-                        }
-                    });
-                    txn.involvedAccountIds = Array.from(ids);
+                setSaveStatusText('Preparing...');
+                const res = await executeFirestorePush({
+                    transactions: [...validTransactions, ...cancelled],
+                    activeFY,
+                    currentUser,
+                    onProgress: setSaveStatusText,
                 });
-
-                const chunks = chunkArray(validTransactions, 450);
-                for (let i = 0; i < chunks.length; i++) {
-                    setSaveStatusText(`Saving transactions: batch ${i + 1} of ${chunks.length}...`);
-                    const batch = writeBatch(db);
-                    chunks[i].forEach(txn => {
-                        const ref = doc(db, 'transactions', txn.id);
-                        batch.set(ref, txn);
-                    });
-                    await batch.commit();
-                }
-
-                setSaveStatusText('Syncing balances for affected accounts...');
-                const syncedCount = await syncBalancesForImportedAccounts(validTransactions, activeFY);
-
-                let msg = `Successfully saved ${validTransactions.length} transactions to Firestore (FY: ${activeFY.name})!`;
-                if (invalidCount > 0) {
-                    msg += `\nSkipped ${invalidCount} transactions that were outside the ${activeFY.name} period.`;
-                }
-                msg += `\n${affectedAccountNames.size} affected accounts updated.`;
-                msg += `\n${syncedCount} account balances auto-synced.`;
-
-                // Update system metadata with latest imported transaction date
-                try {
-                    const txnDates = validTransactions.map(t => t.date).filter(Boolean).sort();
-                    const latestDate = txnDates[txnDates.length - 1] || new Date().toISOString().split('T')[0];
-                    await setDoc(doc(db, 'system', 'metadata'), {
-                        lastUpdatedDate: latestDate,
-                        updatedAt: new Date().toISOString(),
-                        updatedBy: currentUser?.name || 'Admin'
-                    }, { merge: true });
-                } catch (e) {
-                    console.warn("Could not update system metadata:", e);
-                }
-
-                alert(msg);
+                alert(pushResultMessage(res));
                 setPreviewOpen(false);
                 if (setUpdateTrigger) {
                     setUpdateTrigger(prev => prev + 1);

@@ -48,8 +48,9 @@ export default function TallyFirestorePushModal({
             .then(data => {
                 if (!cancelled) {
                     setAnalysis(data);
-                    setPhase(data.validCount > 0 ? 'ready' : 'empty');
-                    if (data.validCount === 0) {
+                    const hasWork = data.validCount > 0 || data.cancelledToDeleteCount > 0;
+                    setPhase(hasWork ? 'ready' : 'empty');
+                    if (!hasWork) {
                         setErrorMsg(`No transactions fall within ${activeFY.name} (${activeFY.startDate} to ${activeFY.endDate}). ${data.skippedCount > 0 ? `All ${data.skippedCount} transactions are outside this FY range.` : ''}`);
                     }
                 }
@@ -166,9 +167,14 @@ export default function TallyFirestorePushModal({
                                         <span className="text-[11px] font-extrabold text-emerald-700 uppercase tracking-wider">New</span>
                                     </div>
                                     <p className="text-2xl font-black text-emerald-900">{analysis.newTxnCount}</p>
-                                    {analysis.existingTxnCount > 0 && (
-                                        <p className="text-[10px] text-amber-600 font-semibold mt-0.5">
-                                            {analysis.existingTxnCount} already exist (will update)
+                                    {analysis.changedTxnCount > 0 && (
+                                        <p className="text-[10px] text-blue-600 font-semibold mt-0.5">
+                                            {analysis.changedTxnCount} changed in Tally (will update)
+                                        </p>
+                                    )}
+                                    {analysis.unchangedTxnCount > 0 && (
+                                        <p className="text-[10px] text-slate-500 font-semibold mt-0.5">
+                                            {analysis.unchangedTxnCount} already saved, unchanged (skipped)
                                         </p>
                                     )}
                                 </div>
@@ -216,17 +222,18 @@ export default function TallyFirestorePushModal({
                                 </div>
                             )}
 
-                            {/* Dedup Info */}
-                            {analysis.existingTxnCount > 0 && (
+                            {/* Changes to existing vouchers */}
+                            {(analysis.changedTxnCount > 0 || analysis.cancelledToDeleteCount > 0) && (
                                 <div className="bg-sky-50 border border-sky-200 rounded-xl p-3.5">
                                     <div className="flex items-start gap-2">
                                         <AlertTriangle className="w-4 h-4 text-sky-600 mt-0.5 shrink-0" />
-                                        <div>
-                                            <p className="text-xs font-bold text-sky-800">Smart Dedup Active</p>
-                                            <p className="text-[11px] text-sky-600 mt-0.5">
-                                                {analysis.existingTxnCount} voucher{analysis.existingTxnCount > 1 ? 's' : ''} already exist in Firebase and will be overwritten.
-                                                Balance delta will only apply for the {analysis.newTxnCount} new transaction{analysis.newTxnCount !== 1 ? 's' : ''}.
-                                            </p>
+                                        <div className="text-[11px] text-sky-700 space-y-0.5">
+                                            {analysis.changedTxnCount > 0 && (
+                                                <p>{analysis.changedTxnCount} saved voucher{analysis.changedTxnCount > 1 ? 's were' : ' was'} changed in Tally — they will be updated and balances corrected.</p>
+                                            )}
+                                            {analysis.cancelledToDeleteCount > 0 && (
+                                                <p>{analysis.cancelledToDeleteCount} voucher{analysis.cancelledToDeleteCount > 1 ? 's were' : ' was'} cancelled in Tally — {analysis.cancelledToDeleteCount > 1 ? 'they' : 'it'} will be removed and balances reversed.</p>
+                                            )}
                                         </div>
                                     </div>
                                 </div>
@@ -279,8 +286,20 @@ export default function TallyFirestorePushModal({
                                 </div>
                                 {result.updatedTransactionCount > 0 && (
                                     <div className="flex justify-between text-xs font-bold">
-                                        <span className="text-slate-500">Updated (overwritten)</span>
+                                        <span className="text-slate-500">Updated (changed in Tally)</span>
                                         <span className="text-blue-700">{result.updatedTransactionCount}</span>
+                                    </div>
+                                )}
+                                {result.unchangedCount > 0 && (
+                                    <div className="flex justify-between text-xs font-bold">
+                                        <span className="text-slate-500">Unchanged (skipped)</span>
+                                        <span className="text-slate-600">{result.unchangedCount}</span>
+                                    </div>
+                                )}
+                                {result.deletedCount > 0 && (
+                                    <div className="flex justify-between text-xs font-bold">
+                                        <span className="text-slate-500">Removed (cancelled in Tally)</span>
+                                        <span className="text-rose-700">{result.deletedCount}</span>
                                     </div>
                                 )}
                                 <div className="flex justify-between text-xs font-bold">
@@ -295,7 +314,7 @@ export default function TallyFirestorePushModal({
                                 )}
                                 <div className="flex justify-between text-xs font-bold">
                                     <span className="text-slate-500">Balances Synced</span>
-                                    <span className="text-slate-800">{result.syncedAccountCount} accounts</span>
+                                    <span className="text-slate-800">{result.syncedAccountCount} account balance{result.syncedAccountCount === 1 ? '' : 's'}</span>
                                 </div>
                             </div>
                         </div>

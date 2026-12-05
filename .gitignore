@@ -26,6 +26,8 @@ dist-ssr
 
 # Tally Proxy
 tally-proxy/node_modules
+tally-proxy/dist
+tally-proxy/build-tmp
 
 # Environment
 .env

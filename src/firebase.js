@@ -1,5 +1,5 @@
 import { initializeApp } from "firebase/app";
-import { getFirestore } from "firebase/firestore";
+import { getFirestore, initializeFirestore, persistentLocalCache, persistentMultipleTabManager } from "firebase/firestore";
 import { getAuth, GoogleAuthProvider } from "firebase/auth";
 
 /*
@@ -32,7 +32,16 @@ let googleProvider;
 
 try {
   app = initializeApp(firebaseConfig);
-  db = getFirestore(app);
+  // Persistent (IndexedDB) cache: lets src/utils/firestoreCache.js serve repeat reads
+  // from the device instead of re-reading thousands of docs from the server (free-tier quota).
+  try {
+    db = initializeFirestore(app, {
+      localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }),
+    });
+  } catch (cacheErr) {
+    console.warn("Firestore persistent cache unavailable, using default:", cacheErr);
+    db = getFirestore(app);
+  }
   auth = getAuth(app);
   googleProvider = new GoogleAuthProvider();
 } catch (error) {

@@ -1,11 +1,13 @@
 import { db } from '../firebase';
-import { collection, getDocs, query, orderBy } from 'firebase/firestore';
+import { collection, query, orderBy } from 'firebase/firestore';
+import { getDocsCached, CACHE_KEYS } from './firestoreCache';
 
 // Fetch all fiscal years from Firestore, sorted by startDate
-export async function fetchFiscalYears() {
+export async function fetchFiscalYears({ force = false } = {}) {
     try {
         const q = query(collection(db, 'fiscalYears'), orderBy('startDate', 'asc'));
-        const snap = await getDocs(q);
+        // Served from the device cache for up to an hour (FYs almost never change)
+        const snap = await getDocsCached(q, CACHE_KEYS.fiscalYears, { ttlMs: 60 * 60 * 1000, force });
         const fys = [];
         snap.forEach(d => fys.push({ id: d.id, ...d.data() }));
         return fys;

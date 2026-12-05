@@ -1,3 +1,4 @@
+import { buildVoucherRecord, parseTallyAmount } from './voucherRecord';
 /**
  * tallyService.js — Tally API Communication Module
  * 
@@ -104,8 +105,11 @@ export function buildListCompaniesXML() {
 </ENVELOPE>`;
 }
 
-/** Build XML to export all Ledger masters via Collection TDL */
-export function buildLedgerExportXML(companyName) {
+/**
+ * Build XML to export all Ledger masters via Collection TDL.
+ * @param {{ fromDate?: string, toDate?: string }} [period] YYYYMMDD — with toDate, CLOSINGBALANCE is "as on" that date
+ */
+export function buildLedgerExportXML(companyName, { fromDate, toDate } = {}) {
     return `<ENVELOPE>
     <HEADER>
         <VERSION>1</VERSION>
@@ -117,6 +121,8 @@ export function buildLedgerExportXML(companyName) {
         <DESC>
             <STATICVARIABLES>
                 ${companyName ? `<SVCURRENTCOMPANY>${escapeXml(companyName)}</SVCURRENTCOMPANY>` : ''}
+                ${fromDate ? `<SVFROMDATE TYPE="Date">${fromDate}</SVFROMDATE>` : ''}
+                ${toDate ? `<SVTODATE TYPE="Date">${toDate}</SVTODATE>` : ''}
                 <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
             </STATICVARIABLES>
             <TDL>
@@ -182,7 +188,42 @@ export function buildVoucherExportXML(companyName, fromDate, toDate) {
                     <COLLECTION NAME="CustomVoucherList" ISINITIALIZE="Yes">
                         <TYPE>Voucher</TYPE>
                         <CHILDORDER>$$Date:$$Value</CHILDORDER>
-                        <FETCH>DATE, VOUCHERTYPENAME, VOUCHERNUMBER, REFERENCE, PARTYLEDGERNAME, AMOUNT, NARRATION, GUID, REMOTEID, ALTERID, MASTERID, ALLLEDGERENTRIES.LIST, LEDGERENTRIES.LIST, ALLINVENTORYENTRIES.LIST</FETCH>
+                        <FETCH>DATE, VOUCHERTYPENAME, VOUCHERNUMBER, REFERENCE, PARTYLEDGERNAME, AMOUNT, NARRATION, ENTEREDBY, GUID, REMOTEID, ALTERID, MASTERID, ISCANCELLED, ISOPTIONAL, ALLLEDGERENTRIES.LIST, LEDGERENTRIES.LIST, ALLINVENTORYENTRIES.LIST</FETCH>
+                    </COLLECTION>
+                </TDLMESSAGE>
+            </TDL>
+        </DESC>
+    </BODY>
+</ENVELOPE>`;
+}
+
+/**
+ * Build XML to export only the vouchers of one ledger (Tally's "Ledger Vouchers")
+ * for a date range. Same FETCH list as buildVoucherExportXML so the same parser works.
+ */
+export function buildLedgerVoucherExportXML(companyName, ledgerName, fromDate, toDate) {
+    return `<ENVELOPE>
+    <HEADER>
+        <VERSION>1</VERSION>
+        <TALLYREQUEST>Export</TALLYREQUEST>
+        <TYPE>Collection</TYPE>
+        <ID>LedgerVoucherList</ID>
+    </HEADER>
+    <BODY>
+        <DESC>
+            <STATICVARIABLES>
+                ${companyName ? `<SVCURRENTCOMPANY>${escapeXml(companyName)}</SVCURRENTCOMPANY>` : ''}
+                ${fromDate ? `<SVFROMDATE TYPE="Date">${fromDate}</SVFROMDATE>` : ''}
+                ${toDate ? `<SVTODATE TYPE="Date">${toDate}</SVTODATE>` : ''}
+                <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
+            </STATICVARIABLES>
+            <TDL>
+                <TDLMESSAGE>
+                    <COLLECTION NAME="LedgerVoucherList" ISINITIALIZE="Yes">
+                        <TYPE>Vouchers : Ledger</TYPE>
+                        <CHILDOF>${escapeXml(ledgerName)}</CHILDOF>
+                        <CHILDORDER>$$Date:$$Value</CHILDORDER>
+                        <FETCH>DATE, VOUCHERTYPENAME, VOUCHERNUMBER, REFERENCE, PARTYLEDGERNAME, AMOUNT, NARRATION, ENTEREDBY, GUID, REMOTEID, ALTERID, MASTERID, ISCANCELLED, ISOPTIONAL, ALLLEDGERENTRIES.LIST, LEDGERENTRIES.LIST, ALLINVENTORYENTRIES.LIST</FETCH>
                     </COLLECTION>
                 </TDLMESSAGE>
             </TDL>
@@ -211,7 +252,7 @@ export function buildIncrementalVoucherExportXML(companyName, alterIdThreshold =
                     <COLLECTION NAME="IncrementalVoucherList" ISINITIALIZE="Yes">
                         <TYPE>Voucher</TYPE>
                         <CHILDORDER>$$Date:$$Value</CHILDORDER>
-                        <FETCH>DATE, VOUCHERTYPENAME, VOUCHERNUMBER, REFERENCE, PARTYLEDGERNAME, AMOUNT, NARRATION, GUID, REMOTEID, ALTERID, MASTERID, ALLLEDGERENTRIES.LIST, LEDGERENTRIES.LIST, ALLINVENTORYENTRIES.LIST</FETCH>
+                        <FETCH>DATE, VOUCHERTYPENAME, VOUCHERNUMBER, REFERENCE, PARTYLEDGERNAME, AMOUNT, NARRATION, ENTEREDBY, GUID, REMOTEID, ALTERID, MASTERID, ISCANCELLED, ISOPTIONAL, ALLLEDGERENTRIES.LIST, LEDGERENTRIES.LIST, ALLINVENTORYENTRIES.LIST</FETCH>
                         <FILTER>OnlyAlteredVouchers</FILTER>
                     </COLLECTION>
                     <SYSTEM TYPE="Formulae" NAME="OnlyAlteredVouchers">$$Number:$ALTERID &gt; ${alterIdThreshold}</SYSTEM>
@@ -457,6 +498,42 @@ export async function fetchLedgerMasters(companyName, tallyUrl = DEFAULT_TALLY_U
     return parseLedgersFromXML(responseText);
 }
 
+/** Throw on an empty / error Tally response. */
+function assertTallyResponse(responseText) {
+    if (!responseText || responseText.trim().length === 0) {
+        throw new Error('Empty response from Tally. Check if company is loaded.');
+    }
+    if (responseText.includes('<LINEERROR>')) {
+        const errorMatch = responseText.match(/<LINEERROR>([^<]+)<\/LINEERROR>/);
+        throw new Error(`Tally Error: ${errorMatch ? errorMatch[1] : 'Unknown error'}`);
+    }
+}
+
+/**
+ * Ledger balances "as on" a date (closing balance at the end of that day).
+ * @param {string} isoDate YYYY-MM-DD
+ * @returns {Promise<Array>} same shape as fetchLedgerMasters
+ */
+export async function fetchLedgerBalancesAsOn(companyName, isoDate, tallyUrl = DEFAULT_TALLY_URL) {
+    const toDate = toTallyDate(isoDate);
+    const responseText = await sendRawRequest(buildLedgerExportXML(companyName, { fromDate: toDate, toDate }), tallyUrl);
+    assertTallyResponse(responseText);
+    return parseLedgersFromXML(responseText);
+}
+
+/**
+ * Vouchers of one ledger for a date range (YYYY-MM-DD), as transaction records.
+ * Note: returns whatever Tally gives for the "Vouchers : Ledger" collection — callers
+ * should check the result (see tallyCompare.fetchTallyAccountVouchers).
+ */
+export async function fetchLedgerVouchers(companyName, ledgerName, fromIso, toIso, tallyUrl = DEFAULT_TALLY_URL) {
+    const xml = buildLedgerVoucherExportXML(companyName, ledgerName, toTallyDate(fromIso), toTallyDate(toIso));
+    const responseText = await sendRawRequest(xml, tallyUrl);
+    if (!responseText || responseText.trim().length === 0) return [];
+    if (responseText.includes('<LINEERROR>')) assertTallyResponse(responseText);
+    return parseVouchersFromXML(responseText);
+}
+
 /**
  * Fetch all stock items (inventory) from Tally.
  * Returns parsed array of stock item objects for the UI.
@@ -679,156 +756,100 @@ function parseStockItemsFromXML(xmlText) {
 }
 
 /**
- * Parse Voucher XML response into an array of transaction objects
- * compatible with the existing parser.js processTransactions() output format.
- * Uses robust regex parsing to prevent DOMParser from choking on undeclared UDF namespaces.
+ * Parse Voucher XML response into transaction records.
+ * Record building (Dr/Cr rule, ledger selection, ids, cancelled flag) lives in
+ * utils/voucherRecord.js and is shared with the Import tab's JSON parser.
+ * Uses regex parsing to prevent DOMParser from choking on undeclared UDF namespaces.
  */
-function parseVouchersFromXML(xmlText) {
+export function parseVouchersFromXML(xmlText) {
     const transactions = [];
-    const vRegex = /<VOUCHER\b[^>]*REMOTEID="([^"]+)"[^>]*>([\s\S]*?)<\/VOUCHER>/gi;
+    const vRegex = /<VOUCHER\b([^>]*)>([\s\S]*?)<\/VOUCHER>/gi;
+    // Removes nested *.LIST blocks (innermost first) so a field lookup only sees this
+    // level's own tags (e.g. a ledger line's AMOUNT, not its BILLALLOCATIONS' AMOUNT).
+    const stripLists = (xml) => {
+        let out = xml;
+        let prev;
+        do {
+            prev = out;
+            out = out.replace(/<([A-Z0-9_.]+\.LIST)\b[^>]*>(?:(?!\.LIST\b)[\s\S])*?<\/\1>/gi, '');
+        } while (out !== prev);
+        return out;
+    };
+    const field = (xml, tag) => {
+        const m = xml.match(new RegExp(`<${tag}\\b[^>]*>([^<]*)</${tag}>`, 'i'));
+        return m ? decodeXmlEntities(m[1].trim()) : '';
+    };
+    const isYes = (v) => String(v || '').trim().toLowerCase() === 'yes';
+    const listBlocks = (xml, listTag) => {
+        const t = listTag.replace(/\./g, '\\.');
+        const re = new RegExp(`<${t}\\b[^>]*>([\\s\\S]*?)</${t}>`, 'gi');
+        const blocks = [];
+        let m;
+        while ((m = re.exec(xml)) !== null) blocks.push(m[1]);
+        return blocks;
+    };
+    const toLine = (block) => {
+        const own = stripLists(block);
+        const deemed = field(own, 'ISDEEMEDPOSITIVE');
+        return {
+            name: field(own, 'LEDGERNAME'),
+            amount: parseTallyAmount(field(own, 'AMOUNT')),
+            deemedPositive: deemed ? isYes(deemed) : undefined,
+        };
+    };
+
     let match;
-
     while ((match = vRegex.exec(xmlText)) !== null) {
-        const guid = match[1];
+        const attrs = match[1];
         const block = match[2];
+        const top = stripLists(block);
 
-        const dateMatch = block.match(/<DATE[^>]*>([^<]+)<\/DATE>/i);
-        const typeMatch = block.match(/<VOUCHERTYPENAME[^>]*>([^<]+)<\/VOUCHERTYPENAME>/i);
-        const noMatch = block.match(/<VOUCHERNUMBER[^>]*>([^<]+)<\/VOUCHERNUMBER>/i);
-        const partyMatch = block.match(/<PARTYLEDGERNAME[^>]*>([^<]+)<\/PARTYLEDGERNAME>/i);
-        const narrMatch = block.match(/<NARRATION[^>]*>([^<]+)<\/NARRATION>/i);
-        const topAmtMatch = block.match(/<AMOUNT[^>]*>([^<]+)<\/AMOUNT>/i);
-        const alterMatch = block.match(/<ALTERID[^>]*>([^<]+)<\/ALTERID>/i);
-        const masterMatch = block.match(/<MASTERID[^>]*>([^<]+)<\/MASTERID>/i);
+        const remoteId = (attrs.match(/REMOTEID="([^"]+)"/i) || [])[1] || '';
+        // REMOTEID is what earlier pushes used as the doc id (it equals the voucher GUID)
+        const guid = decodeXmlEntities(remoteId) || field(top, 'GUID');
 
-        const alterId = alterMatch ? parseInt(alterMatch[1].trim(), 10) : 0;
-        const masterId = masterMatch ? parseInt(masterMatch[1].trim(), 10) : 0;
+        // Ledger lines: a voucher carries ALLLEDGERENTRIES or LEDGERENTRIES
+        let ledgerBlocks = listBlocks(block, 'ALLLEDGERENTRIES.LIST');
+        if (ledgerBlocks.length === 0) ledgerBlocks = listBlocks(block, 'LEDGERENTRIES.LIST');
+        const ledgerLines = ledgerBlocks.map(toLine);
 
-        const dateRaw = dateMatch ? dateMatch[1].trim() : '';
-        const date = dateRaw.length === 8 ? `${dateRaw.slice(0, 4)}-${dateRaw.slice(4, 6)}-${dateRaw.slice(6, 8)}` : dateRaw;
-        const type = decodeXmlEntities(typeMatch ? typeMatch[1].trim() : '');
-        const voucherNo = decodeXmlEntities(noMatch ? noMatch[1].trim() : '');
-        const partyLedger = decodeXmlEntities(partyMatch ? partyMatch[1].trim() : '');
-        const narration = decodeXmlEntities(narrMatch ? narrMatch[1].trim() : '');
-        const topAmount = topAmtMatch ? Math.abs(parseFloat(topAmtMatch[1].replace(/[^0-9.\-]/g, '')) || 0) : 0;
-
-        const debitEntries = [];
-        const creditEntries = [];
-
-        // Determine if this voucher has ALLLEDGERENTRIES.LIST
-        const hasAllLedgers = block.includes('<ALLLEDGERENTRIES.LIST>');
-        const targetRegex = hasAllLedgers
-            ? /<ALLLEDGERENTRIES\.LIST>([\s\S]*?)<\/ALLLEDGERENTRIES\.LIST>/gi
-            : /<LEDGERENTRIES\.LIST>([\s\S]*?)<\/LEDGERENTRIES\.LIST>/gi;
-
-        let eMatch;
-        while ((eMatch = targetRegex.exec(block)) !== null) {
-            const eBlock = eMatch[1];
-            const nameM = eBlock.match(/<LEDGERNAME[^>]*>([^<]+)<\/LEDGERNAME>/i);
-            const amtM = eBlock.match(/<AMOUNT[^>]*>([^<]+)<\/AMOUNT>/i);
-            const posM = eBlock.match(/<ISDEEMEDPOSITIVE[^>]*>([^<]+)<\/ISDEEMEDPOSITIVE>/i);
-
-            if (nameM) {
-                const name = decodeXmlEntities(nameM[1].trim());
-                const rawAmt = amtM ? amtM[1].replace(/[^0-9.\-]/g, '') : '0';
-                const parsedAmt = parseFloat(rawAmt) || 0;
-                const absAmt = Math.abs(parsedAmt);
-                const isPos = posM ? posM[1].trim().toLowerCase() === 'yes' : parsedAmt < 0;
-
-                if (isPos) {
-                    debitEntries.push({ name, amount: absAmt });
-                } else {
-                    creditEntries.push({ name, amount: absAmt });
-                }
-            }
-        }
-
-        // If debits or credits are still empty, check for ACCOUNTINGALLOCATIONS.LIST inside inventory
-        if (debitEntries.length === 0 || creditEntries.length === 0) {
-            const allocRegex = /<ACCOUNTINGALLOCATIONS\.LIST>([\s\S]*?)<\/ACCOUNTINGALLOCATIONS\.LIST>/gi;
-            let aMatch;
-            while ((aMatch = allocRegex.exec(block)) !== null) {
-                const aBlock = aMatch[1];
-                const nameM = aBlock.match(/<LEDGERNAME[^>]*>([^<]+)<\/LEDGERNAME>/i);
-                const amtM = aBlock.match(/<AMOUNT[^>]*>([^<]+)<\/AMOUNT>/i);
-                const posM = aBlock.match(/<ISDEEMEDPOSITIVE[^>]*>([^<]+)<\/ISDEEMEDPOSITIVE>/i);
-
-                if (nameM) {
-                    const name = decodeXmlEntities(nameM[1].trim());
-                    const rawAmt = amtM ? amtM[1].replace(/[^0-9.\-]/g, '') : '0';
-                    const parsedAmt = parseFloat(rawAmt) || 0;
-                    const absAmt = Math.abs(parsedAmt);
-                    const isPos = posM ? posM[1].trim().toLowerCase() === 'yes' : parsedAmt < 0;
-
-                    if (isPos && !debitEntries.some(e => e.name === name)) {
-                        debitEntries.push({ name, amount: absAmt });
-                    } else if (!isPos && !creditEntries.some(e => e.name === name)) {
-                        creditEntries.push({ name, amount: absAmt });
-                    }
-                }
-            }
-        }
-
-        // Parse Inventory Entries
+        // Inventory lines + their accounting allocations (sales/purchase ledger)
         const inventory = [];
-        const invRegex = /<ALLINVENTORYENTRIES\.LIST>([\s\S]*?)<\/ALLINVENTORYENTRIES\.LIST>/gi;
-        let invM;
-        while ((invM = invRegex.exec(block)) !== null) {
-            const invBlock = invM[1];
-            const itemM = invBlock.match(/<STOCKITEMNAME[^>]*>([^<]+)<\/STOCKITEMNAME>/i);
-            const qtyM = invBlock.match(/<(?:ACTUALQTY|BILLEDQTY)[^>]*>([^<]+)<\/(?:ACTUALQTY|BILLEDQTY)>/i);
-            const rateM = invBlock.match(/<RATE[^>]*>([^<]+)<\/RATE>/i);
-            const amtM = invBlock.match(/<AMOUNT[^>]*>([^<]+)<\/AMOUNT>/i);
-
-            if (itemM) {
+        const allocationLines = [];
+        listBlocks(block, 'ALLINVENTORYENTRIES.LIST').forEach(invBlock => {
+            const own = stripLists(invBlock);
+            const itemName = field(own, 'STOCKITEMNAME');
+            if (itemName) {
                 inventory.push({
-                    itemName: decodeXmlEntities(itemM[1].trim()),
-                    qty: decodeXmlEntities(qtyM ? qtyM[1].trim() : ''),
-                    rate: decodeXmlEntities(rateM ? rateM[1].trim() : ''),
-                    amount: amtM ? Math.abs(parseFloat(amtM[1].replace(/[^0-9.\-]/g, '')) || 0) : 0,
+                    itemName,
+                    qty: field(own, 'ACTUALQTY') || field(own, 'BILLEDQTY'),
+                    rate: field(own, 'RATE'),
+                    amount: Math.abs(parseTallyAmount(field(own, 'AMOUNT'))),
                 });
             }
-        }
-
-        // Fallback if no ledger entries were found
-        if (debitEntries.length === 0 && creditEntries.length === 0 && topAmount > 0) {
-            debitEntries.push({ name: partyLedger || 'Debit', amount: topAmount });
-            creditEntries.push({ name: 'Credit', amount: topAmount });
-        }
-
-        // Calculate totals
-        const totalDebit = debitEntries.reduce((acc, curr) => acc + curr.amount, 0);
-        const totalCredit = creditEntries.reduce((acc, curr) => acc + curr.amount, 0);
-        const voucherAmount = totalDebit || totalCredit || topAmount;
-
-        const primaryDebit = debitEntries.length > 0 ? debitEntries[0].name : (partyLedger || '-');
-        const primaryCredit = creditEntries.length > 0 ? creditEntries[0].name : '-';
-
-        const allDebitNames = [...new Set(debitEntries.map(e => e.name).filter(Boolean))];
-        const allCreditNames = [...new Set(creditEntries.map(e => e.name).filter(Boolean))];
-
-        transactions.push({
-            id: guid,
-            guid,
-            date,
-            type,
-            voucherNo,
-            voucherNumber: voucherNo,
-            debitAccount: primaryDebit,
-            debitAmount: totalDebit || voucherAmount,
-            creditAccount: primaryCredit,
-            creditAmount: totalCredit || voucherAmount,
-            amount: voucherAmount,
-            allDebitEntries: debitEntries,
-            allCreditEntries: creditEntries,
-            allDebitAccounts: allDebitNames.length > 0 ? allDebitNames : (primaryDebit !== '-' ? [primaryDebit] : []),
-            allCreditAccounts: allCreditNames.length > 0 ? allCreditNames : (primaryCredit !== '-' ? [primaryCredit] : []),
-            narration,
-            partyLedger,
-            inventory,
-            alterId,
-            masterId,
+            listBlocks(invBlock, 'ACCOUNTINGALLOCATIONS.LIST').forEach(a => allocationLines.push(toLine(a)));
         });
+
+        const record = buildVoucherRecord({
+            guid,
+            date: field(top, 'DATE'),
+            type: field(top, 'VOUCHERTYPENAME'),
+            voucherNo: field(top, 'VOUCHERNUMBER'),
+            narration: field(top, 'NARRATION'),
+            enteredBy: field(top, 'ENTEREDBY'),
+            partyLedger: field(top, 'PARTYLEDGERNAME'),
+            alterId: parseInt(field(top, 'ALTERID'), 10) || 0,
+            masterId: parseInt(field(top, 'MASTERID'), 10) || 0,
+            isCancelled: isYes(field(top, 'ISCANCELLED')),
+            isOptional: isYes(field(top, 'ISOPTIONAL')),
+            ledgerLines,
+            allocationLines,
+            inventory,
+        });
+        if (record) {
+            record.voucherNumber = record.voucherNo; // legacy alias used by the Tally Sync UI
+            transactions.push(record);
+        }
     }
 
     return transactions;
