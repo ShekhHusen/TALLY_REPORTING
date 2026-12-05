@@ -20,7 +20,6 @@ import {
     clearTallySyncCache,
     getCacheSize,
     formatBytes,
-    fetchTdlSyncStatus,
     DEFAULT_TALLY_URL,
     isLoopbackUrl,
 } from '../utils/tallyService';
@@ -38,7 +37,7 @@ import {
     ChevronLeft, ChevronRight, Zap, Filter, RotateCcw,
     BarChart3, Radio, Activity, Clock, Sparkles,
     Settings, LayoutDashboard, ShieldCheck, X,
-    Copy, Check, Power, UploadCloud, GitCompareArrows
+    Copy, Check, UploadCloud, GitCompareArrows
 } from 'lucide-react';
 
 const PREVIEW_PAGE_SIZE = 50;
@@ -101,7 +100,6 @@ export default function TallySyncTab({ currentUser, setUpdateTrigger }) {
         window.addEventListener('keydown', onKey);
         return () => window.removeEventListener('keydown', onKey);
     }, [showConfigModal]);
-    const [tdlStatus, setTdlStatus] = useState({ tdlInstalled: false, isSyncEnabled: true });
     const [copiedTdlPath, setCopiedTdlPath] = useState(false);
 
     // ── Fiscal Year (for Firestore Push) ──
@@ -245,20 +243,8 @@ export default function TallySyncTab({ currentUser, setUpdateTrigger }) {
                 const activeCo = selectedCompany;
                 if (!activeCo) return;
 
-                // Check TDL Add-on status in TallyPrime
-                if (activeCo) {
-                    try {
-                        const tdlInfo = await fetchTdlSyncStatus(activeCo, tallyUrl);
-                        setTdlStatus(tdlInfo);
-                        // If TDL add-on is installed and user turned OFF sync in Tally, pause polling
-                        if (tdlInfo.tdlInstalled && !tdlInfo.isSyncEnabled) {
-                            setIsAutoSyncing(false);
-                            return;
-                        }
-                    } catch {
-                        // fallback
-                    }
-                }
+                // Note: never ask Tally for the TDL's own collection (JBTWebSyncInfo) here.
+                // If the TDL isn't loaded, Tally shows "Could not find description" and closes.
 
                 // 2. Incremental Voucher Sync (only if autoSync is enabled)
                 if (!autoSyncEnabled) {
@@ -1205,32 +1191,6 @@ export default function TallySyncTab({ currentUser, setUpdateTrigger }) {
                                 </div>
                             )}
 
-                            {/* Banner: TDL Add-on installed but Sync turned OFF inside Tally */}
-                            {tdlStatus.tdlInstalled && !tdlStatus.isSyncEnabled && (
-                                <div className="bg-gradient-to-r from-rose-50 via-pink-50 to-rose-50 border-2 border-rose-300 rounded-2xl p-4 shadow-xs flex items-center justify-between gap-4">
-                                    <div className="flex items-center gap-3.5">
-                                        <div className="p-2.5 bg-rose-100 text-rose-800 rounded-xl shrink-0">
-                                            <Power className="w-5 h-5 stroke-[2.2]" />
-                                        </div>
-                                        <div>
-                                            <div className="flex items-center gap-2">
-                                                <h3 className="text-sm font-black text-rose-950">Web Sync is Paused Inside TallyPrime</h3>
-                                                <span className="text-[10px] bg-rose-200 text-rose-900 font-extrabold px-2 py-0.5 rounded-full uppercase">Sync OFF</span>
-                                            </div>
-                                            <p className="text-xs text-rose-800 mt-0.5">
-                                                You turned off web sync from inside Tally. Press <kbd className="bg-white border border-rose-300 px-1 py-0.5 rounded text-[10px] font-bold">Alt + W</kbd> in TallyPrime or open the <strong>Web Reporting Connector</strong> to turn it back ON.
-                                            </p>
-                                        </div>
-                                    </div>
-                                    <button
-                                        type="button"
-                                        onClick={openConfigModal}
-                                        className="px-3.5 py-1.5 bg-white border border-rose-200 hover:bg-rose-100 text-rose-800 font-bold rounded-xl text-xs shrink-0 cursor-pointer"
-                                    >
-                                        TDL Info
-                                    </button>
-                                </div>
-                            )}
 
 
                             {/* Transaction Range & Sync Console */}
@@ -2440,13 +2400,6 @@ export default function TallySyncTab({ currentUser, setUpdateTrigger }) {
                                 <section className="space-y-2">
                                     <div className="flex items-center justify-between gap-2">
                                         <h4 className={sectionTitle}>TDL Add-on</h4>
-                                        <span className={`text-[10px] font-black px-2 py-0.5 rounded-full ${
-                                            !tdlStatus.tdlInstalled
-                                                ? 'bg-slate-200 text-slate-600'
-                                                : tdlStatus.isSyncEnabled ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'
-                                        }`}>
-                                            {!tdlStatus.tdlInstalled ? 'Not loaded' : tdlStatus.isSyncEnabled ? 'Sync ON' : 'Sync OFF'}
-                                        </span>
                                     </div>
                                     <button
                                         type="button"

@@ -149,6 +149,12 @@ export function startProxy() {
 
     // Forward POST requests to Tally sequentially with Connection: close
     app.post(['/', '/tally'], (req, res) => {
+        // Older web app versions ask for the TDL's own collection. If the TDL isn't loaded,
+        // Tally pops "Could not find description!" and quits — so answer it here instead.
+        if (typeof req.body === 'string' && /<ID>\s*JBTWebSyncInfo\s*<\/ID>/i.test(req.body)) {
+            res.set('Content-Type', 'text/xml; charset=utf-8');
+            return res.send('<ENVELOPE></ENVELOPE>');
+        }
         runSequentially(async () => {
             const controller = new AbortController();
             const timeoutId = setTimeout(() => controller.abort(), 35000);
