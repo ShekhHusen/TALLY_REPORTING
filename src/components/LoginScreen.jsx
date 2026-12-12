@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
 import { auth, googleProvider, db } from '../firebase';
-import { signInWithPopup } from 'firebase/auth';
-import { collection, query, where, getDocs, setDoc, doc } from 'firebase/firestore';
+import { signInWithPopup, signOut } from 'firebase/auth';
+import { setDoc, doc } from 'firebase/firestore';
+import { authMessage, loadProfile, signInWithUsername } from '../utils/authUsers';
 import { 
     Briefcase, 
     Lock, 
@@ -27,6 +28,20 @@ export default function LoginScreen({ onLoginSuccess }) {
     const [password, setPassword] = useState('');
     const [showPassword, setShowPassword] = useState(false);
 
+    /** Let an active person in; anyone else is signed out again with the reason. */
+    const enter = async (profile) => {
+        if (profile?.status === 'active') {
+            onLoginSuccess(profile);
+            return;
+        }
+        await signOut(auth).catch(() => {});
+        if (profile?.status === 'pending') {
+            setPendingMsg('Your account is awaiting admin approval. Please check back shortly.');
+        } else {
+            setError('This account has no access. Please contact your administrator.');
+        }
+    };
+
     const handleGoogleSignIn = async () => {
         setLoading(true);
         setError('');
@@ -35,47 +50,27 @@ export default function LoginScreen({ onLoginSuccess }) {
             const result = await signInWithPopup(auth, googleProvider);
             const user = result.user;
             
-            // Check if user exists in Firestore
-            const usersRef = collection(db, 'users');
-            const q = query(usersRef, where('email', '==', user.email));
-            const snapshot = await getDocs(q);
-            
-            if (snapshot.empty) {
+            let profile = await loadProfile(user.uid);
+            if (!profile) {
+                // First sign-in: the owners become admin, anyone else waits for approval
+                // (firestore.rules enforce the same)
                 const isAdmin = user.email === 'husnailalam06@gmail.com' || user.email === 'jaybaudhimaitraders@gmail.com';
-
-                const newUser = {
+                profile = {
                     uid: user.uid,
                     email: user.email,
                     name: user.displayName || user.email.split('@')[0],
                     role: isAdmin ? 'admin' : 'user',
                     status: isAdmin ? 'active' : 'pending',
-                    // No default password — set one in User Management if a username login is wanted
                     customUsername: '',
-                    customPassword: '',
                     allowedTabs: ['accounts', 'transactions', 'import'],
                     allowedAccount: null
                 };
-                
-                await setDoc(doc(db, 'users', user.uid), newUser);
-                
-                if (isAdmin) {
-                    onLoginSuccess(newUser);
-                } else {
-                    setPendingMsg('Your access request has been submitted. Please notify an administrator to approve your account.');
-                }
-            } else {
-                const userData = snapshot.docs[0].data();
-                if (userData.status === 'active') {
-                    onLoginSuccess(userData);
-                } else if (userData.status === 'pending') {
-                    setPendingMsg('Your account is awaiting admin approval. Please check back shortly.');
-                } else {
-                    setError('Your account has been deactivated or suspended. Please contact your administrator.');
-                }
+                await setDoc(doc(db, 'users', user.uid), profile);
             }
+            await enter(profile);
         } catch (err) {
             console.error(err);
-            setError(err.message || 'Failed to sign in with Google');
+            setError(authMessage(err));
         } finally {
             setLoading(false);
         }
@@ -88,32 +83,15 @@ export default function LoginScreen({ onLoginSuccess }) {
         setPendingMsg('');
         
         try {
-            // No built-in admin/admin: on an empty database it let anyone become admin.
-            // The first admin signs in with Google; credentials are set in User Management.
             if (!username.trim() || !password) {
                 setError('Enter your username and password.');
                 return;
             }
-
-            const usersRef = collection(db, 'users');
-            const q = query(usersRef, where('customUsername', '==', username), where('customPassword', '==', password));
-            const snapshot = await getDocs(q);
-            
-            if (snapshot.empty) {
-                setError('Invalid username or password. Please verify your credentials.');
-            } else {
-                const userData = snapshot.docs[0].data();
-                if (userData.status === 'active') {
-                    onLoginSuccess(userData);
-                } else if (userData.status === 'pending') {
-                    setPendingMsg('Your account is awaiting admin approval.');
-                } else {
-                    setError('Your account has been deactivated or suspended.');
-                }
-            }
+            const user = await signInWithUsername(username, password);
+            await enter(await loadProfile(user.uid));
         } catch (err) {
             console.error(err);
-            setError('Failed to log in. Please check your connection and try again.');
+            setError(authMessage(err));
         } finally {
             setLoading(false);
         }

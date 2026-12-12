@@ -17,6 +17,7 @@ import https from 'https';
 import fs from 'fs';
 import path from 'path';
 import { APP_DIR } from './paths.js';
+import { checkFirebaseConfig, firebaseHeaders, parseFirebaseConfig, signInToFirebase } from './firebase-config.js';
 
 const configFile = (dir) => path.join(dir, 'proxy-remote.json');
 const BIN_DIR = path.join(APP_DIR, 'bin');
@@ -24,7 +25,7 @@ const LOCAL_CLOUDFLARED = path.join(BIN_DIR, 'cloudflared.exe');
 const CLOUDFLARED_DOWNLOAD_URL =
     'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe';
 
-// Same public Firebase web config the web app falls back to (src/firebase.js)
+// Used until another project is set (installer, firebase-config.txt or status page)
 const DEFAULT_FIREBASE_PROJECT_ID = 'tally-reporting';
 const OLD_DEFAULT_FIREBASE_PROJECT_ID = 'jbmt-reporting';
 const DEFAULT_FIREBASE_API_KEY = 'AIzaSyCrqNgwRJ0RqZqZRJlETX7nTgwEltCO33g';
@@ -38,6 +39,7 @@ const DEFAULT_FIREBASE_API_KEY = 'AIzaSyCrqNgwRJ0RqZqZRJlETX7nTgwEltCO33g';
  *  token         pairing code for remote devices
  *  tunnelEnabled Cloudflare quick tunnel on/off
  *  tallyPort     TallyPrime's HTTP port (installer reads it from tally.ini)
+ *  firebase*      database the Tally link is saved in; firebaseSetByUser = chosen, never replaced by a default
  *  lanAccess     also listen on the office network (Wi-Fi URL); off = localhost only
  */
 export function loadRemoteConfig(dir = APP_DIR) {
@@ -56,7 +58,7 @@ export function loadRemoteConfig(dir = APP_DIR) {
     if (cfg.tunnelEnabled === undefined) { cfg.tunnelEnabled = true; changed = true; }
     // Installed PCs saved the previous project as the default — move them to the new one
     // (the pairing code stays). A project set by hand is left alone.
-    if (cfg.firebaseProjectId === OLD_DEFAULT_FIREBASE_PROJECT_ID) {
+    if (!cfg.firebaseSetByUser && cfg.firebaseProjectId === OLD_DEFAULT_FIREBASE_PROJECT_ID) {
         cfg.firebaseProjectId = DEFAULT_FIREBASE_PROJECT_ID;
         cfg.firebaseApiKey = DEFAULT_FIREBASE_API_KEY;
         changed = true;
@@ -77,6 +79,50 @@ export function saveRemoteConfig(cfg, dir = APP_DIR) {
         console.error('[REMOTE] Could not save proxy-remote.json:', e.message);
     }
 }
+
+// Result of the last attempt to save the link, for the status page: null | 'ok' | 'denied' | 'error'
+let lastPublish = null;
+
+/** Switch the settings to another project. A login belongs to one project, so it goes too. */
+export function setFirebaseProject(cfg, { projectId, apiKey }) {
+    if (cfg.firebaseProjectId !== projectId) {
+        delete cfg.firebaseRefreshToken;
+        delete cfg.firebaseLogin;
+    }
+    Object.assign(cfg, { firebaseProjectId: projectId, firebaseApiKey: apiKey, firebaseSetByUser: true });
+}
+
+/**
+ * Save what was entered on the status page: a config, a login, or both. Everything is
+ * checked first, so a mistake leaves the working settings alone.
+ * @param {{ config?: string, username?: string, password?: string }} input
+ */
+export async function applyFirebaseSettings(cfg, input, { tunnel, dir = APP_DIR } = {}) {
+    const next = (input.config || '').trim()
+        ? parseFirebaseConfig(input.config)
+        : { projectId: cfg.firebaseProjectId, apiKey: cfg.firebaseApiKey };
+    await checkFirebaseConfig(next);
+    const login = input.username || input.password ? await signInToFirebase(next, input.username, input.password) : null;
+
+    const old = { ...cfg };
+    const url = tunnel?.getState().url;
+    setFirebaseProject(cfg, next);
+    lastPublish = null;
+    if (login) {
+        cfg.firebaseLogin = login.username;
+        cfg.firebaseRefreshToken = login.refreshToken;
+    }
+    saveRemoteConfig(cfg, dir);
+
+    if (url) {
+        // Leave no dead link in the old database, then tell devices of the new one
+        if (old.firebaseProjectId !== next.projectId) await clearTunnelUrlIfOurs(old, [url]).catch(() => false);
+        await publishTunnelUrl(cfg, url, { attempts: 2 });
+    }
+}
+
+/** What the status page may show. Never the refresh token. */
+export const firebaseStatus = (cfg) => ({ projectId: cfg.firebaseProjectId, login: cfg.firebaseLogin || null, publish: lastPublish });
 
 export function tokenMatches(expected, given) {
     if (!expected || !given) return false;
@@ -112,7 +158,7 @@ export async function publishTunnelUrl(cfg, url, { attempts = 5 } = {}) {
         try {
             const res = await fetch(endpoint, {
                 method: 'PATCH',
-                headers: { 'Content-Type': 'application/json' },
+                headers: { 'Content-Type': 'application/json', ...(await firebaseHeaders(cfg)) },
                 body: JSON.stringify({
                     fields: {
                         tallyTunnelUrl: { stringValue: url || '' },
@@ -122,13 +168,16 @@ export async function publishTunnelUrl(cfg, url, { attempts = 5 } = {}) {
                 signal: AbortSignal.timeout(attempts > 1 ? 15000 : 4000),
             });
             if (res.ok) {
+                lastPublish = 'ok';
                 console.log(`[REMOTE] Tunnel URL published to Firestore: ${url || '(cleared)'}`);
                 return true;
             }
             const text = await res.text().catch(() => '');
             console.error(`[REMOTE] Firestore publish failed (HTTP ${res.status}): ${text.slice(0, 200)}`);
-            if (res.status === 403 || res.status === 401) return false; // rules deny — web app will publish instead
+            lastPublish = res.status === 403 || res.status === 401 ? 'denied' : 'error';
+            if (lastPublish === 'denied') return false; // rules need a login — web app will publish instead
         } catch (e) {
+            lastPublish = 'error';
             console.error(`[REMOTE] Firestore publish error (attempt ${attempt}):`, e.message);
         }
         if (attempt < attempts) await new Promise(r => setTimeout(r, attempt * 3000));
@@ -140,6 +189,7 @@ export async function publishTunnelUrl(cfg, url, { attempts = 5 } = {}) {
 async function readPublishedUrl(cfg) {
     try {
         const res = await fetch(`${metadataUrl(cfg)}?mask.fieldPaths=tallyTunnelUrl&key=${encodeURIComponent(cfg.firebaseApiKey)}`, {
+            headers: await firebaseHeaders(cfg),
             signal: AbortSignal.timeout(4000),
         });
         if (!res.ok) return null;

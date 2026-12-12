@@ -125,7 +125,9 @@ export default function EmployeeTab({ currentUser, navigationParams }) {
         const fetchEmployees = async () => {
             setLoadingEmployees(true);
             try {
-                const snap = await getDocs(collection(db, 'employees'));
+                // Salaries: only admins may read every employee
+                const snap = await getDocs(isAdmin ? collection(db, 'employees')
+                    : query(collection(db, 'employees'), where('linkedUserId', '==', currentUser?.uid || '')));
                 const list = [];
                 snap.forEach(d => list.push({ id: d.id, ...d.data() }));
                 list.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
@@ -137,7 +139,7 @@ export default function EmployeeTab({ currentUser, navigationParams }) {
             }
         };
         fetchEmployees();
-    }, []);
+    }, [isAdmin, currentUser?.uid]);
 
     // Fetch users list for linking (admin only)
     useEffect(() => {
@@ -159,7 +161,7 @@ export default function EmployeeTab({ currentUser, navigationParams }) {
         if (isAdmin || !currentUser?.uid) return;
         const check = async () => {
             try {
-                const snap = await getDocs(collection(db, 'employees'));
+                const snap = await getDocs(query(collection(db, 'employees'), where('linkedUserId', '==', currentUser.uid)));
                 snap.forEach(d => {
                     const data = d.data();
                     if (data.linkedUserId === currentUser.uid) {

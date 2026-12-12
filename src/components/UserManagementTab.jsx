@@ -1,6 +1,10 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { db } from '../firebase';
-import { collection, getDocs, doc, updateDoc, setDoc, deleteDoc, query } from 'firebase/firestore';
+import { collection, getDocs, query } from 'firebase/firestore';
+import {
+    authMessage, createUserWithLogin, deleteUserProfile, loginTypeOf,
+    passwordProblem, removeStoredPasswords, saveUser, usernameProblem,
+} from '../utils/authUsers';
 import { getDocsCached, CACHE_KEYS } from '../utils/firestoreCache';
 import {
     Users, 
@@ -48,6 +52,9 @@ export const STANDARD_USER_TABS = [
     { id: 'tallyentry', label: 'Tally Entry', desc: 'Create & push vouchers to TallyPrime', icon: FilePlus2 },
 ];
 
+// firestore.rules keep such users out of accounts and vouchers until their queries ask for one account only
+const SINGLE_ACCOUNT_OFF = 'Limiting a user to one account is switched off for now: the app would still load every account in their browser.';
+
 export const isSuperAdminUser = (u) => Boolean(u && u.role === 'admin' && u.adminType !== 'secondary');
 export const isSecondaryAdminUser = (u) => Boolean(u && (u.role === 'secondary_admin' || (u.role === 'admin' && u.adminType === 'secondary')));
 export const isAnyAdminUser = (u) => isSuperAdminUser(u) || isSecondaryAdminUser(u);
@@ -91,6 +98,7 @@ export default function UserManagementTab({ updateTrigger, currentUser }) {
     const [newAllowedTabs, setNewAllowedTabs] = useState(['dashboard', 'accounts', 'transactions', 'followups', 'employee', 'import']);
     const [newAllowedAccount, setNewAllowedAccount] = useState('');
     const [creatingSaving, setCreatingSaving] = useState(false);
+    const canManage = isSuperAdminUser(currentUser);
 
     // Delete confirmation modal states & toast
     const [userToDeleteForConfirm, setUserToDeleteForConfirm] = useState(null);
@@ -122,7 +130,11 @@ export default function UserManagementTab({ updateTrigger, currentUser }) {
             // Fetch users
             const usersSnap = await getDocs(query(collection(db, 'users')));
             const usersData = [];
-            usersSnap.forEach(d => usersData.push({ id: d.id, ...d.data() }));
+            usersSnap.forEach(d => usersData.push({ ...d.data(), id: d.id }));
+            if (canManage) {
+                await removeStoredPasswords(usersData).catch(e => console.warn('Old passwords not removed yet:', e));
+            }
+            usersData.forEach(u => { delete u.customPassword; });
             // Sort: Super Admins -> Secondary Admins -> Standard Users, then by name
             usersData.sort((a, b) => {
                 if (isSuperAdminUser(a) && !isSuperAdminUser(b)) return -1;
@@ -151,7 +163,7 @@ export default function UserManagementTab({ updateTrigger, currentUser }) {
         setRole(currentRole);
         setStatus(user.status || 'active');
         setCustomUsername(user.customUsername || '');
-        setCustomPassword(user.customPassword || '');
+        setCustomPassword('');
         if (isSup) {
             setAllowedTabs(ALL_SYSTEM_TABS.map(t => t.id));
         } else if (user.allowedTabs && user.allowedTabs.length > 0) {
@@ -177,15 +189,28 @@ export default function UserManagementTab({ updateTrigger, currentUser }) {
     const handleSaveEdit = async () => {
         if (!editingUser) return;
 
-        // Disallow non-super admins from modifying a super admin
-        if (!isSuperAdminUser(currentUser) && isSuperAdminUser(editingUser)) {
-            setToast({ type: 'error', message: "Only a Super Admin can edit another Super Admin account." });
+        // Anyone who can edit users could give themselves every right (firestore.rules agree)
+        if (!canManage) {
+            setToast({ type: 'error', message: 'Only a Super Admin can change users.' });
+            return;
+        }
+
+        // A username login needs a valid username; a password only when it is being set
+        const loginType = loginTypeOf(editingUser);
+        const problem = (loginType === 'password' || (loginType === 'none' && customPassword)
+            ? usernameProblem(customUsername) : '') || (customPassword ? passwordProblem(customPassword) : '')
+            || (role === 'user' && allowedAccount ? SINGLE_ACCOUNT_OFF : '');
+        if (problem) {
+            setToast({ type: 'error', message: problem });
+            return;
+        }
+        if (editingUser.id === currentUser?.uid) {
+            setToast({ type: 'error', message: 'You cannot change your own role or access. Another Super Admin can.' });
             return;
         }
 
         setSaving(true);
         try {
-            const userRef = doc(db, 'users', editingUser.id);
             const isSavingSuper = role === 'admin';
             const isSavingSecondary = role === 'secondary_admin';
             
@@ -198,14 +223,12 @@ export default function UserManagementTab({ updateTrigger, currentUser }) {
                 role: isSavingSecondary ? 'secondary_admin' : role,
                 adminType: isSavingSuper ? 'primary' : isSavingSecondary ? 'secondary' : null,
                 status,
-                customUsername: customUsername.trim(),
-                customPassword: customPassword.trim(),
                 allowedTabs: computedAllowedTabs,
                 allowedAccount: isSavingSuper ? null : (allowedAccount || null)
             };
-            await updateDoc(userRef, payload);
+            const saved = await saveUser(editingUser, payload, { username: customUsername, password: customPassword });
 
-            setUsers(prev => prev.map(u => u.id === editingUser.id ? { ...u, ...payload } : u));
+            setUsers(prev => prev.map(u => u.id === editingUser.id ? saved : u));
             setEditingUser(null);
             setToast({
                 type: 'success',
@@ -215,7 +238,7 @@ export default function UserManagementTab({ updateTrigger, currentUser }) {
             console.error("Error updating user:", err);
             setToast({
                 type: 'error',
-                message: "Failed to update user: " + err.message
+                message: "Failed to update user: " + authMessage(err)
             });
         } finally {
             setSaving(false);
@@ -229,10 +252,15 @@ export default function UserManagementTab({ updateTrigger, currentUser }) {
             return;
         }
 
+        const problem = usernameProblem(newUsername) || passwordProblem(newPassword)
+            || (newRole === 'user' && newAllowedAccount ? SINGLE_ACCOUNT_OFF : '');
+        if (problem) {
+            setToast({ type: 'error', message: problem });
+            return;
+        }
+
         setCreatingSaving(true);
         try {
-            const newUid = 'user_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
-            const email = newEmail.trim() || `${(newUsername.trim() || newName.trim().replace(/\s+/g, '').toLowerCase())}@local.app`;
             
             const isCreatingSuper = newRole === 'admin';
             const isCreatingSecondary = newRole === 'secondary_admin';
@@ -240,22 +268,16 @@ export default function UserManagementTab({ updateTrigger, currentUser }) {
                 ? ALL_SYSTEM_TABS.map(t => t.id)
                 : (newAllowedTabs.length > 0 ? newAllowedTabs : ['dashboard', 'accounts', 'transactions', 'followups', 'employee', 'import']);
 
-            const newUserDoc = {
-                id: newUid,
-                uid: newUid,
+            const newUserDoc = await createUserWithLogin({
                 name: newName.trim(),
-                email: email,
+                email: newEmail.trim(),
                 role: isCreatingSecondary ? 'secondary_admin' : newRole,
                 adminType: isCreatingSuper ? 'primary' : isCreatingSecondary ? 'secondary' : null,
                 status: newStatus,
-                customUsername: newUsername.trim() || (isCreatingSuper ? `superadmin_${Date.now().toString().slice(-4)}` : isCreatingSecondary ? `secadmin_${Date.now().toString().slice(-4)}` : newName.trim().toLowerCase().replace(/\s+/g, '')),
-                customPassword: newPassword.trim() || 'password123',
                 allowedTabs: computedAllowedTabs,
                 allowedAccount: isCreatingSuper ? null : (newAllowedAccount || null),
                 createdAt: new Date().toISOString()
-            };
-
-            await setDoc(doc(db, 'users', newUid), newUserDoc);
+            }, newUsername, newPassword);
 
             setUsers(prev => {
                 const next = [newUserDoc, ...prev];
@@ -288,7 +310,7 @@ export default function UserManagementTab({ updateTrigger, currentUser }) {
             console.error("Error creating user:", err);
             setToast({
                 type: 'error',
-                message: "Failed to create user: " + err.message
+                message: "Failed to create user: " + authMessage(err)
             });
         } finally {
             setCreatingSaving(false);
@@ -318,18 +340,7 @@ export default function UserManagementTab({ updateTrigger, currentUser }) {
                 throw new Error("User identifier is missing.");
             }
 
-            // Primary delete using target.id
-            if (target.id) {
-                await deleteDoc(doc(db, 'users', target.id));
-            }
-            // If uid is different from target.id, also delete to ensure no orphan doc exists
-            if (target.uid && target.uid !== target.id) {
-                try {
-                    await deleteDoc(doc(db, 'users', target.uid));
-                } catch (e) {
-                    console.warn("Doc cleanup:", e);
-                }
-            }
+            await deleteUserProfile(target);
 
             // Update local state immediately
             setUsers(prev => prev.filter(u => {
@@ -435,7 +446,7 @@ export default function UserManagementTab({ updateTrigger, currentUser }) {
                 <div className="flex flex-wrap items-center gap-2.5">
              
 
-                    <button
+                    {canManage && <button
                         onClick={() => {
                             setNewRole('secondary_admin');
                             setShowAddModal(true);
@@ -444,7 +455,7 @@ export default function UserManagementTab({ updateTrigger, currentUser }) {
                     >
                         <UserPlus size={15} className="stroke-[2.5]" />
                         <span>Add User / Admin</span>
-                    </button>
+                    </button>}
                 </div>
             </div>
 
@@ -543,9 +554,9 @@ export default function UserManagementTab({ updateTrigger, currentUser }) {
                                             {u.customUsername ? (
                                                 <div className="flex flex-col gap-0.5">
                                                     <span><span className="text-slate-400 font-normal">User:</span> <strong className="text-slate-700 font-bold">{u.customUsername}</strong></span>
-                                                    <span><span className="text-slate-400 font-normal">Pass:</span> <strong className="text-slate-700 font-bold">{u.customPassword}</strong></span>
+                                                    {loginTypeOf(u) === 'none' && <span className="text-amber-700 font-bold">Set a password to let them sign in</span>}
                                                 </div>
-                                            ) : <span className="text-slate-400">-</span>}
+                                            ) : <span className="text-slate-400">{loginTypeOf(u) === 'google' ? 'Google' : '-'}</span>}
                                         </td>
                                         <td className="hidden md:table-cell px-5 py-3 text-[11px] text-slate-600 font-medium">
                                             {isSup ? (
@@ -592,7 +603,7 @@ export default function UserManagementTab({ updateTrigger, currentUser }) {
                                             )}
                                         </td>
                                         <td className="px-5 py-3 text-right">
-                                            <div className="flex items-center justify-end gap-1.5">
+                                            <div className={`items-center justify-end gap-1.5 ${canManage ? 'flex' : 'hidden'}`}>
                                                 <button 
                                                     onClick={() => handleEditClick(u)}
                                                     className="inline-flex items-center justify-center bg-indigo-50 hover:bg-indigo-100 text-indigo-600 px-2.5 py-1.5 rounded-lg text-xs font-bold transition-colors gap-1 shadow-2xs cursor-pointer"
@@ -822,25 +833,29 @@ export default function UserManagementTab({ updateTrigger, currentUser }) {
                                 </select>
                             </div>
 
-                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                            {loginTypeOf(editingUser) === 'google' && (
+                                <p className="text-xs font-semibold text-slate-600">Signs in with Google, so there is no username or password to set here.</p>
+                            )}
+                            <div className={`grid grid-cols-1 sm:grid-cols-2 gap-4 ${loginTypeOf(editingUser) === 'google' ? 'hidden' : ''}`}>
                                 <div>
-                                    <label className="block text-xs font-extrabold text-slate-700 uppercase tracking-wider mb-1.5">Custom Username</label>
+                                    <label className="block text-xs font-extrabold text-slate-700 uppercase tracking-wider mb-1.5">Login Username</label>
                                     <input 
                                         type="text" 
                                         value={customUsername} 
                                         onChange={(e) => setCustomUsername(e.target.value)}
                                         className="w-full px-3 py-2 sm:px-4 sm:py-2.5 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 text-sm font-bold bg-white text-slate-900 shadow-xs"
-                                        placeholder="Optional username"
+                                        placeholder="e.g. ramesh"
                                     />
                                 </div>
                                 <div>
-                                    <label className="block text-xs font-extrabold text-slate-700 uppercase tracking-wider mb-1.5">Custom Password</label>
+                                    <label className="block text-xs font-extrabold text-slate-700 uppercase tracking-wider mb-1.5">New Password</label>
                                     <input 
-                                        type="text" 
+                                        type="password" 
+                                        autoComplete="new-password"
                                         value={customPassword} 
                                         onChange={(e) => setCustomPassword(e.target.value)}
                                         className="w-full px-3 py-2 sm:px-4 sm:py-2.5 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 text-sm font-bold bg-white text-slate-900 shadow-xs"
-                                        placeholder="Optional password"
+                                        placeholder={loginTypeOf(editingUser) === 'password' ? 'Leave blank to keep the current one' : 'At least 8 characters'}
                                     />
                                 </div>
                             </div>
@@ -1196,11 +1211,12 @@ export default function UserManagementTab({ updateTrigger, currentUser }) {
                                             Login Password *
                                         </label>
                                         <input 
-                                            type="text" 
+                                            type="password" 
+                                            autoComplete="new-password"
                                             required
                                             value={newPassword} 
                                             onChange={(e) => setNewPassword(e.target.value)}
-                                            placeholder="e.g. securePass123"
+                                            placeholder="At least 8 characters"
                                             className="w-full px-3 py-2 sm:px-4 sm:py-2.5 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 text-sm font-bold bg-white text-slate-900 shadow-xs"
                                         />
                                     </div>

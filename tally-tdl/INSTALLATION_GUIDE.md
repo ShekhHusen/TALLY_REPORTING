@@ -24,6 +24,7 @@ Roz ka kaam: kuch nahi. PC on, Tally khula → web app connected.
 | Kaam | Kaise |
 |---|---|
 | Status / pairing code dekhna | Start menu → **JBT Tally Connector** (ya `http://localhost:3001`) |
+| Firebase database / login badalna | Start menu → "JBT Tally Connector" → **Database ya login badlein** → config paste → Save (dobara install nahi) |
 | Update | Naya `JBTTallyConnector.exe` double-click (pairing code wahi rehta hai) |
 | Hatana | Settings → Apps → **JBT Tally Connector** → Uninstall |
 | Log | `%LOCALAPPDATA%\JBTTallyConnector\connector.log` |

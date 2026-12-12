@@ -15,7 +15,8 @@ import zlib from 'zlib';
 import readline from 'readline';
 import sea from 'node:sea';
 import { IS_SEA, APP_NAME, EXE_NAME, CONNECTOR_VERSION, INSTALL_DIR } from '../paths.js';
-import { loadRemoteConfig, saveRemoteConfig } from '../remote.js';
+import { loadRemoteConfig, saveRemoteConfig, setFirebaseProject } from '../remote.js';
+import { checkFirebaseConfig, parseFirebaseConfig } from '../firebase-config.js';
 import { configureAll, findTallyInstalls, isTallyRunning } from './tally-ini.js';
 import { registerApp, unregisterApp, stopConnectors, runElevated, startDetached, openUrl, deleteFolderLater } from './windows.js';
 import { START_HIDDEN_VBS, OPEN_STATUS_VBS, STOP_BAT, buildInstalledTdl } from './files.js';
@@ -80,6 +81,57 @@ function asset(name) {
 function ask(question) {
     const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
     return new Promise(resolve => rl.question(question, (ans) => { rl.close(); resolve((ans || '').trim()); }));
+}
+
+/** Read a pasted block of any length: done when no new line came for a moment. Just Enter = ''. */
+function askBlock(question) {
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+    process.stdout.write(question);
+    return new Promise(resolve => {
+        const lines = [];
+        let timer;
+        rl.on('line', (line) => {
+            lines.push(line);
+            clearTimeout(timer);
+            timer = setTimeout(() => rl.close(), 700);
+        });
+        rl.on('close', () => resolve(lines.join('\n').trim()));
+    });
+}
+
+const CONFIG_TXT = 'firebase-config.txt';
+
+/**
+ * Which Firebase project? firebase-config.txt next to the setup file wins, otherwise ask.
+ * Enter keeps the current project.
+ */
+async function chooseFirebase(cfg) {
+    const file = path.join(path.dirname(process.execPath), CONFIG_TXT);
+    let text = '';
+    try { text = fs.readFileSync(file, 'utf8'); } catch { /* not given */ }
+    let fromFile = !!text.trim();
+    if (!fromFile && !process.stdin.isTTY) return;
+
+    for (;;) {
+        if (!fromFile) {
+            out.line('');
+            out.line(`Firebase database: ${cfg.firebaseProjectId}`);
+            out.line('Yahi rakhna hai to Enter dabayein. Doosra chahiye to Firebase config yahan paste karke Enter dabayein:');
+            text = await askBlock('  > ');
+            if (!text) return;
+        }
+        try {
+            const next = parseFirebaseConfig(text);
+            await checkFirebaseConfig(next);
+            setFirebaseProject(cfg, next);
+            out.line(`✓ Firebase database: ${next.projectId}${fromFile ? ` (${CONFIG_TXT} se)` : ''}`);
+            return;
+        } catch (e) {
+            out.line(`! ${fromFile ? `${CONFIG_TXT}: ` : ''}${e.message}`);
+            if (!process.stdin.isTTY) return;
+            fromFile = false;
+        }
+    }
 }
 
 const out = {
@@ -231,6 +283,8 @@ async function runInstall() {
     if (oldToken && !fs.existsSync(path.join(INSTALL_DIR, '.installed'))) cfg.token = oldToken;
     saveRemoteConfig(cfg, INSTALL_DIR);
     out.ok();
+    await chooseFirebase(cfg);
+    saveRemoteConfig(cfg, INSTALL_DIR);
 
     // 4. TallyPrime: load our TDL + make sure the HTTP port is on
     out.step(4, total, 'TallyPrime setup (TDL + port)');
@@ -301,6 +355,7 @@ async function runInstall() {
         out.line('  2. F1 → Settings → Connectivity → "TallyPrime acts as" = Both, Port = 9000');
     }
     out.line('');
+    out.line(`Firebase database: ${cfg.firebaseProjectId} (badalna ho to status page se, dobara install nahi karna)`);
     out.line('Status page browser me khul raha hai. Baad me: Start menu → "JBT Tally Connector".');
     openUrl(STATUS_URL);
     await ask('\n  Band karne ke liye Enter dabayein...');

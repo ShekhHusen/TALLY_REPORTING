@@ -1,0 +1,125 @@
+rules_version = '2';
+
+// Who may read and write what. Roles and tabs come from users/{auth uid}.
+// Keep in step with App.jsx (tabs) and src/utils/authUsers.js (logins).
+// Live only after they are published: Firebase console → Firestore → Rules.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function me() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+    function active() {
+      return request.auth != null && me().status == 'active';
+    }
+    function superRole() {
+      return me().role == 'admin' && me().get('adminType', null) != 'secondary';
+    }
+    function isSuper() {
+      return active() && superRole();
+    }
+    function isAdmin() {
+      return active() && me().role in ['admin', 'secondary_admin'];
+    }
+    // Not limited to a single account. Limited users get no books at all: the app's
+    // queries ask for every account, so a rule cannot cut the result down for them.
+    function staff() {
+      return active() && me().get('allowedAccount', null) in [null, ''];
+    }
+    function hasTab(ids) {
+      return superRole() || me().get('allowedTabs', []).hasAny(ids);
+    }
+    // Accounts and vouchers are changed from any of these screens
+    function canWriteBooks() {
+      return staff() && hasTab(['accounts', 'transactions', 'import', 'tallysync']);
+    }
+    function changesOnly(fields) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(fields);
+    }
+
+    // ── People ────────────────────────────────────────────────
+    function firstGoogleSignIn(uid) {
+      let d = request.resource.data;
+      let owner = request.auth.token.email in ['husnailalam06@gmail.com', 'jaybaudhimaitraders@gmail.com'];
+      return request.auth.uid == uid
+        && request.auth.token.firebase.sign_in_provider == 'google.com'
+        && request.auth.token.email_verified == true
+        && d.email == request.auth.token.email
+        && d.keys().hasOnly(['uid', 'email', 'name', 'role', 'status', 'customUsername', 'allowedTabs', 'allowedAccount'])
+        && d.uid == uid && d.customUsername == '' && d.allowedAccount == null
+        && d.allowedTabs.hasOnly(['accounts', 'transactions', 'import'])
+        && ((d.role == 'user' && d.status == 'pending')
+          || (owner && d.role == 'admin' && d.status == 'active'));
+    }
+
+    match /users/{uid} {
+      allow get: if request.auth != null && request.auth.uid == uid;
+      allow read: if staff();
+      allow create: if firstGoogleSignIn(uid) || isSuper();
+      allow update: if isSuper()
+        || (active() && request.auth.uid == uid && changesOnly(['ignoredAccounts']))
+        || (staff() && hasTab(['tallysync']) && changesOnly(['ignoredAccounts'])); // merging duplicate accounts
+      allow delete: if isSuper() && request.auth.uid != uid;
+    }
+
+    // Username → sign-in address. Needed before signing in, one username at a time.
+    match /logins/{username} {
+      allow get: if true;
+      allow list: if false;
+      allow write: if isSuper();
+    }
+
+    // ── Books ─────────────────────────────────────────────────
+    match /accounts/{id} {
+      allow read: if staff();
+      allow write: if canWriteBooks();
+      match /fiscalYears/{fyId} {
+        allow read: if staff();
+        allow write: if canWriteBooks();
+      }
+    }
+    match /{path=**}/fiscalYears/{fyId} {
+      allow read: if staff(); // balances of every account for one year
+    }
+    match /transactions/{id} {
+      allow read: if staff();
+      allow write: if canWriteBooks();
+    }
+    match /fiscalYears/{id} {
+      allow read: if active();
+      allow write: if isAdmin() && hasTab(['settings']);
+    }
+
+    // ── Follow-ups ────────────────────────────────────────────
+    match /followUps/{id} {
+      allow read: if staff();
+      allow create, update: if staff() && hasTab(['followups', 'accounts', 'dashboard', 'tallysync']);
+      allow delete: if isAdmin();
+    }
+
+    // ── Employees ─────────────────────────────────────────────
+    // Salaries: admins see all, anyone else only the record linked to them
+    match /employees/{id} {
+      allow read: if active() && (isAdmin() || resource.data.linkedUserId == request.auth.uid);
+      allow write: if isAdmin() && hasTab(['employee']);
+    }
+    match /attendance/{id} {
+      allow read: if active() && hasTab(['employee', 'dashboard']);
+      allow write: if isAdmin() && hasTab(['employee']);
+    }
+
+    // ── Tally sync ────────────────────────────────────────────
+    match /syncIndex/{id} {
+      allow read: if staff();
+      allow write: if canWriteBooks();
+    }
+    // Includes the Tally link. It must never be writable without signing in: other
+    // devices send their pairing code to whatever address is stored here.
+    match /system/{id} {
+      allow read: if active();
+      allow write: if staff() && hasTab(['accounts', 'transactions', 'import', 'tallysync', 'tallyentry']);
+    }
+
+    // Anything not listed above is closed.
+  }
+}

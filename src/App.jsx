@@ -1,7 +1,9 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { db, auth } from './firebase';
-import { doc, updateDoc, getDoc, collection, query, orderBy, limit, getDocs } from 'firebase/firestore';
-import { signOut } from 'firebase/auth';
+import { doc, getDoc, collection, query, orderBy, limit, getDocs } from 'firebase/firestore';
+import { onAuthStateChanged, signOut } from 'firebase/auth';
+import { authMessage, changeOwnPassword, loadProfile, loginTypeOf, passwordProblem } from './utils/authUsers';
+import { invalidateCache } from './utils/firestoreCache';
 import ImportCenter from './components/ImportCenter';
 import AccountsTab from './components/AccountsTab';
 import TransactionsTab from './components/TransactionsTab';
@@ -55,6 +57,8 @@ export default function App() {
             return saved ? JSON.parse(saved) : null;
         } catch { return null; }
     });
+    // The database only answers a signed-in person: wait for Firebase before opening any tab
+    const [authReady, setAuthReady] = useState(false);
     const [activeTab, setActiveTab] = useState('');
     const [tabParams, setTabParams] = useState({});
 
@@ -70,6 +74,7 @@ export default function App() {
     
     // For updating user's custom password
     const [showChangePassword, setShowChangePassword] = useState(false);
+    const [currentPassword, setCurrentPassword] = useState('');
     const [newPassword, setNewPassword] = useState('');
 
     const [updateTrigger, setUpdateTrigger] = useState(0);
@@ -148,7 +153,7 @@ export default function App() {
 
     // Fetch last updated date for admin (super or secondary)
     useEffect(() => {
-        if (!db || !isAdmin) return;
+        if (!db || !isAdmin || !authReady) return;
 
         let isMounted = true;
         const fetchLastUpdated = async () => {
@@ -189,7 +194,7 @@ export default function App() {
 
         fetchLastUpdated();
         return () => { isMounted = false; };
-    }, [currentUser, updateTrigger, isAdmin]);
+    }, [currentUser, updateTrigger, isAdmin, authReady]);
 
     // Wrapper to sync user state with sessionStorage
     const handleSetCurrentUser = (valOrFn) => {
@@ -204,6 +209,32 @@ export default function App() {
         });
     };
 
+    // Reloaded tab: take the role and tabs from the server again, never from the saved copy
+    useEffect(() => {
+        if (!auth) return undefined;
+        const savedUid = currentUser?.uid;
+        let first = true;
+        return onAuthStateChanged(auth, async (user) => {
+            const restoring = first;
+            first = false;
+            if (!user || (restoring && savedUid && user.uid !== savedUid)) {
+                handleSetCurrentUser(null);
+            } else if (restoring && savedUid) {
+                try {
+                    const profile = await loadProfile(user.uid);
+                    if (profile?.status === 'active') handleSetCurrentUser(profile);
+                    else { handleSetCurrentUser(null); await signOut(auth); }
+                } catch (err) {
+                    console.error('Could not refresh the user profile:', err);
+                    if (err?.code === 'permission-denied') { handleSetCurrentUser(null); await signOut(auth); }
+                }
+            }
+            setAuthReady(true);
+        });
+    // Runs once: later sign-ins are handled by LoginScreen
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, []);
+
     const handleLogout = async () => {
         try {
             if (auth) {
@@ -212,22 +243,23 @@ export default function App() {
         } catch (e) {
             console.error(e);
         }
+        invalidateCache(); // the next person on this device reads their own data
         handleSetCurrentUser(null);
         setActiveTab('');
     };
 
     const handleChangePassword = async () => {
-        if (!newPassword || !db || !currentUser) return;
+        const problem = !currentPassword ? 'Enter your current password.' : passwordProblem(newPassword);
+        if (problem) { alert(problem); return; }
         try {
-            const userRef = doc(db, 'users', currentUser.uid);
-            await updateDoc(userRef, { customPassword: newPassword });
-            handleSetCurrentUser(prev => ({ ...prev, customPassword: newPassword }));
+            await changeOwnPassword(currentPassword, newPassword);
             alert("Password updated successfully!");
             setShowChangePassword(false);
+            setCurrentPassword('');
             setNewPassword('');
         } catch (err) {
             console.error(err);
-            alert("Failed to change password");
+            alert(err?.code === 'auth/invalid-credential' ? 'The current password is wrong.' : authMessage(err));
         }
     };
 
@@ -242,6 +274,14 @@ export default function App() {
                         Please provide valid Firebase credentials in your environment variables.
                     </p>
                 </div>
+            </div>
+        );
+    }
+
+    if (!authReady) {
+        return (
+            <div className="min-h-screen flex items-center justify-center bg-slate-50">
+                <RefreshCw className="w-6 h-6 text-slate-400 animate-spin" aria-label="Loading" />
             </div>
         );
     }
@@ -475,15 +515,32 @@ export default function App() {
                 <main className="flex-1 overflow-hidden p-3 md:p-4 bg-gray-50 pb-24 md:pb-4 flex flex-col min-h-0">
                     
                     {/* Password Change Modal */}
-                    {showChangePassword && (
+                    {showChangePassword && loginTypeOf(currentUser) !== 'password' && (
+                        <div className="shrink-0 mb-6 p-5 bg-white border border-gray-200 rounded-xl shadow-sm flex items-center justify-between gap-4 max-w-xl">
+                            <p className="text-sm font-semibold text-gray-700">You sign in with Google, so there is no separate password here. Change it in your Google account.</p>
+                            <button onClick={() => setShowChangePassword(false)} className="bg-gray-100 hover:bg-gray-200 text-gray-800 px-5 py-2.5 rounded-lg text-sm font-bold">Close</button>
+                        </div>
+                    )}
+                    {showChangePassword && loginTypeOf(currentUser) === 'password' && (
                         <div className="shrink-0 mb-6 p-5 bg-white border border-gray-200 rounded-xl shadow-sm flex flex-col sm:flex-row items-start sm:items-end gap-4 max-w-xl mx-auto md:mx-0">
                             <div className="flex-1 w-full">
-                                <label className="block text-sm font-semibold text-gray-700 mb-1">Set New Password</label>
+                                <label htmlFor="current-password" className="block text-sm font-semibold text-gray-700 mb-1">Current Password</label>
+                                <input
+                                    id="current-password"
+                                    type="password"
+                                    autoComplete="current-password"
+                                    value={currentPassword}
+                                    onChange={(e) => setCurrentPassword(e.target.value)}
+                                    className="w-full border-gray-300 rounded-lg shadow-sm focus:ring-2 focus:ring-blue-500 focus:border-blue-500 px-4 py-2.5 border transition-shadow mb-3"
+                                />
+                                <label htmlFor="new-password" className="block text-sm font-semibold text-gray-700 mb-1">New Password</label>
                                 <input 
                                     type="password" 
                                     value={newPassword}
                                     onChange={(e) => setNewPassword(e.target.value)}
-                                    placeholder="Enter secure password"
+                                    id="new-password"
+                                    autoComplete="new-password"
+                                    placeholder="At least 8 characters"
                                     className="w-full border-gray-300 rounded-lg shadow-sm focus:ring-2 focus:ring-blue-500 focus:border-blue-500 px-4 py-2.5 border transition-shadow"
                                 />
                             </div>

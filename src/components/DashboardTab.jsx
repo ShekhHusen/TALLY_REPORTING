@@ -277,7 +277,8 @@ export default function DashboardTab({ currentUser, setActiveTab }) {
             setLoadingEmployees(true);
             try {
                 const [empSnap, attSnap] = await Promise.all([
-                    getDocs(collection(db, 'employees')),
+                    getDocs(isAdmin ? collection(db, 'employees') // salaries: admins only
+                        : query(collection(db, 'employees'), where('linkedUserId', '==', currentUser?.uid || ''))),
                     getDocs(query(collection(db, 'attendance'), where('month', '==', selectedMonth)))
                 ]);
 

@@ -1,6 +1,6 @@
 import { initializeApp } from "firebase/app";
 import { getFirestore, initializeFirestore, persistentLocalCache, persistentMultipleTabManager } from "firebase/firestore";
-import { getAuth, GoogleAuthProvider } from "firebase/auth";
+import { getAuth, GoogleAuthProvider, setPersistence, browserSessionPersistence } from "firebase/auth";
 
 
 // Live project by default. To point this PC's dev server somewhere else (e.g. a test
@@ -34,6 +34,8 @@ try {
     db = getFirestore(app);
   }
   auth = getAuth(app);
+  // Signed in until the tab is closed (as before)
+  setPersistence(auth, browserSessionPersistence).catch(() => {});
   googleProvider = new GoogleAuthProvider();
 } catch (error) {
   console.error("Firebase initialization failed. Are Vercel Environment Variables missing?", error);

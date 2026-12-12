@@ -13,7 +13,7 @@
 import express from 'express';
 import cors from 'cors';
 import os from 'os';
-import { loadRemoteConfig, startTunnel, isRemoteRequest, tokenMatches } from './remote.js';
+import { applyFirebaseSettings, firebaseStatus, loadRemoteConfig, startTunnel, isRemoteRequest, tokenMatches } from './remote.js';
 import { IS_SEA, CONNECTOR_VERSION } from './paths.js';
 import { renderStatusPage } from './status-page.js';
 
@@ -142,7 +142,7 @@ export function startProxy() {
             // Pairing code + tunnel URL are only revealed to the browser on this PC
             remote: isRemoteRequest(req)
                 ? { authorized: true }
-                : { ...tunnel.getState(), token: remoteCfg.token },
+                : { ...tunnel.getState(), token: remoteCfg.token, firebase: firebaseStatus(remoteCfg) },
             timestamp: new Date().toISOString(),
         });
     });
@@ -255,6 +255,21 @@ export function startProxy() {
         }
         res.json({ ok: true });
         setImmediate(() => shutdownAndExit('shutdown request'));
+    });
+
+    // Change the Firebase project / login from the status page. Same guard as above, plus the
+    // Host check: a page on another name that resolves to this PC must not get in.
+    app.post('/__firebase', async (req, res) => {
+        const localHost = /^(localhost|127\.0\.0\.1)(:\d+)?$/i.test(req.headers.host || '');
+        if (isRemoteRequest(req) || !localHost || req.headers['x-jbt-control'] !== 'firebase') {
+            return res.status(403).json({ error: 'forbidden' });
+        }
+        try {
+            await applyFirebaseSettings(remoteCfg, JSON.parse(req.body), { tunnel });
+            res.json({ ok: true, firebase: firebaseStatus(remoteCfg) });
+        } catch (e) {
+            res.status(400).json({ error: e.message });
+        }
     });
 
     for (const sig of ['SIGINT', 'SIGTERM', 'SIGBREAK', 'SIGHUP']) {

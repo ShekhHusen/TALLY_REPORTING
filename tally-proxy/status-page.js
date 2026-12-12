@@ -28,6 +28,11 @@ export function renderStatusPage() {
   button { font: 700 13px Segoe UI, sans-serif; border:0; border-radius:9px; padding:8px 14px; background:#2563eb; color:#fff; cursor:pointer; margin-left:8px; }
   button.secondary { background:#e2e8f0; color:#0f172a; }
   ol { margin:8px 0 0; padding-left:20px; font-size:13px; line-height:1.6; color:#334155; }
+  textarea, input { width:100%; font: 13px Consolas, monospace; border:1px solid #94a3b8; border-radius:9px; padding:8px 10px; margin-top:4px; }
+  form label { display:block; font-size:13px; font-weight:600; margin-top:12px; }
+  form button { margin:12px 0 0; } button:disabled { opacity:.6; cursor:default; }
+  summary { cursor:pointer; font-size:13px; font-weight:700; color:#2563eb; margin-top:10px; }
+  .msg { font-size:13px; font-weight:600; margin-top:10px; } .msg.bad { color:var(--bad); } .msg.ok { color:var(--ok); }
   .url { font: 12px Consolas, monospace; color: var(--muted); word-break: break-all; }
   .foot { color: var(--muted); font-size: 12px; text-align:center; margin-top: 18px; }
 </style>
@@ -57,6 +62,25 @@ export function renderStatusPage() {
   </div>
 
   <div class="card">
+    <div class="row"><span class="dot" id="d-fb"></span><div>
+      <div class="label" id="t-fb">Firebase database</div>
+      <div class="hint" id="h-fb"></div></div></div>
+    <details id="fb-box"><summary>Database ya login badlein</summary>
+      <form id="fb-form">
+        <label for="fb-config">Firebase config</label>
+        <textarea id="fb-config" rows="7" spellcheck="false" placeholder="const firebaseConfig = { apiKey: &quot;...&quot;, projectId: &quot;...&quot; };"></textarea>
+        <div class="hint">Firebase → Project settings → Your apps se poora config paste karein. Sirf login badalna ho to khaali chhodein.</div>
+        <label for="fb-user">Web app username (zaroori nahi)</label>
+        <input id="fb-user" autocomplete="off" spellcheck="false">
+        <label for="fb-pass">Password</label>
+        <input id="fb-pass" type="password" autocomplete="new-password">
+        <div class="hint">Database me login zaroori ho to aisa user dein jise "Tally Entry" tab mila ho. Password save nahi hota.</div>
+        <button type="submit" id="fb-save">Save</button>
+      </form></details>
+    <div class="msg" id="fb-msg" role="status"></div>
+  </div>
+
+  <div class="card">
     <div class="label">Kaise use karein</div>
     <ol>
       <li>TallyPrime kholo aur company load karo — connector khud jud jayega.</li>
@@ -82,6 +106,37 @@ export function renderStatusPage() {
       setTimeout(() => { $('copy').textContent = 'Copy'; }, 1500);
     });
   };
+  $('fb-form').onsubmit = async (e) => {
+    e.preventDefault();
+    const msg = (cls, text) => { $('fb-msg').className = 'msg ' + cls; $('fb-msg').textContent = text; };
+    const body = { config: $('fb-config').value, username: $('fb-user').value, password: $('fb-pass').value };
+    if (!body.config.trim() && !body.username.trim()) return msg('bad', 'Config ya login bharein.');
+    $('fb-save').disabled = true;
+    msg('', 'Check ho raha hai...');
+    try {
+      const r = await fetch('/__firebase', { method: 'POST', headers: { 'X-JBT-Control': 'firebase' }, body: JSON.stringify(body) });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.error);
+      $('fb-form').reset();
+      $('fb-box').open = false;
+      msg('ok', 'Save ho gaya. Project: ' + d.firebase.projectId);
+      refresh();
+    } catch (err) {
+      msg('bad', err.message || 'Save nahi hua');
+    }
+    $('fb-save').disabled = false;
+  };
+  function showFirebase(fb) {
+    if (!fb) return;
+    const who = fb.login ? ' · login: ' + fb.login : '';
+    if (fb.publish === 'denied') {
+      set('fb', 'warn', 'Firebase: ' + fb.projectId, 'Link save karne ke liye login chahiye. Neeche web app ka username/password dein, ya is PC par web app me Tally Sync kholein.' + who);
+    } else if (fb.publish === 'error') {
+      set('fb', 'bad', 'Firebase: ' + fb.projectId, 'Link save nahi hua. Config ya internet check karein.' + who);
+    } else {
+      set('fb', fb.publish === 'ok' ? 'ok' : '', 'Firebase: ' + fb.projectId, (fb.publish === 'ok' ? 'Doosre devices ko link yahin se milta hai.' : 'Web app bhi isi project par honi chahiye.') + who);
+    }
+  }
   async function refresh() {
     try {
       const r = await fetch('/health', { cache: 'no-store' });
@@ -93,6 +148,7 @@ export function renderStatusPage() {
         set('tally', 'warn', 'TallyPrime nahi mila', 'TallyPrime kholo. Agar khula hai: F1 → Settings → Connectivity → "TallyPrime acts as" = Both, Port = ' + h.tallyPort + ', phir Tally restart karo.');
       }
       const rm = h.remote || {};
+      showFirebase(rm.firebase);
       token = rm.token || '';
       $('code').textContent = token || '—';
       if (rm.status === 'online') {
