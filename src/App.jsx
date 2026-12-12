@@ -119,9 +119,8 @@ export default function App() {
     const hasTabAccess = (tabId) => {
         if (!currentUser) return false;
         if (isSuperAdmin) return true;
-        if (isSecondaryAdmin) {
-            return Boolean(currentUser.allowedTabs?.includes(tabId));
-        }
+        // Limited to one account: the other tabs need all accounts, which the rules do not give
+        if (currentUser.allowedAccount) return tabId === 'accounts';
         return Boolean(currentUser.allowedTabs?.includes(tabId));
     };
 
@@ -129,7 +128,7 @@ export default function App() {
         if (isSuperAdmin) return true;
         if (isSecondaryAdmin) {
             // Secondary admins only see tabs explicitly assigned to them
-            return Boolean(currentUser.allowedTabs?.includes(item.id));
+            return hasTabAccess(item.id);
         }
         // Standard user cannot access adminOnly tabs
         if (item.adminOnly) return false;

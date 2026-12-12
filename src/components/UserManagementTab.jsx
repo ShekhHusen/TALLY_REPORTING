@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useId, useMemo, useState } from 'react';
 import { db } from '../firebase';
 import { collection, getDocs } from 'firebase/firestore';
+import { getDocsCached, CACHE_KEYS } from '../utils/firestoreCache';
+import { mergeAccountDocs } from '../utils/tallyCompare';
 import {
     authMessage, createUserWithLogin, deleteUserProfile, loginTypeOf,
     passwordProblem, removeStoredPasswords, saveUser, usernameProblem,
@@ -31,6 +33,10 @@ const ROLES = [
     { id: 'secondary_admin', label: 'Secondary Admin', hint: 'Chosen tabs, plus everyone’s follow-ups and employee records.' },
     { id: 'admin', label: 'Super Admin', hint: 'Opens everything and manages users.' },
 ];
+const ACCOUNT_ACCESS = [
+    { id: 'all', label: 'All accounts' },
+    { id: 'one', label: 'One account only' },
+];
 const STATUSES = [
     { id: 'active', label: 'Active', tone: 'bg-emerald-50 text-emerald-800', dot: 'bg-emerald-500' },
     { id: 'pending', label: 'Pending', tone: 'bg-amber-50 text-amber-800', dot: 'bg-amber-500' },
@@ -59,6 +65,10 @@ const sortUsers = (list) => {
 
 function accessText(u) {
     if (isSuperAdminUser(u)) return { short: 'All tabs' };
+    if (u.allowedAccount) {
+        const short = u.allowedAccountIds?.length ? `Only ${u.allowedAccount}` : `Only ${u.allowedAccount} (choose it again)`;
+        return { short, full: short };
+    }
     const names = TABS.filter(t => u.allowedTabs?.includes(t.id)).map(t => t.label);
     if (names.length === 0) return { short: 'No tabs' };
     return { short: names.slice(0, 3).join(', ') + (names.length > 3 ? ` +${names.length - 3}` : ''), full: names.join(', ') };
@@ -98,6 +108,39 @@ function StatusBadge({ user, className = '' }) {
     );
 }
 
+/** Search the accounts and pick one. selected: { name } or null */
+function AccountPicker({ id, accounts, error, selected, onPick }) {
+    const [search, setSearch] = useState('');
+    if (selected) {
+        return (
+            <div className="flex items-center justify-between gap-3 px-3 py-2.5 border border-slate-300 rounded-lg">
+                <span className="text-sm font-semibold text-slate-900 truncate">{selected.name}</span>
+                <button type="button" onClick={() => onPick(null)} className={`shrink-0 text-[13px] font-semibold text-indigo-700 hover:text-indigo-900 rounded px-1 cursor-pointer ${FOCUS}`}>Change</button>
+            </div>
+        );
+    }
+    const term = search.trim().toLowerCase();
+    const found = (accounts || []).filter(a => a.name.toLowerCase().includes(term)
+        || (a.previousNames || []).some(p => (p || '').toLowerCase().includes(term)));
+    return (
+        <div>
+            <label htmlFor={id} className="sr-only">Search account</label>
+            <input id={id} value={search} onChange={(e) => setSearch(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') e.preventDefault(); }} placeholder="Search account" autoComplete="off" className={FIELD} />
+            <div className="mt-1.5 max-h-44 overflow-y-auto border border-slate-200 rounded-lg p-1">
+                {error ? <p className="px-2 py-2 text-[13px] text-rose-700">Accounts did not load. {error}</p>
+                    : !accounts ? <p className="px-2 py-2 text-[13px] text-slate-600">Loading accounts…</p>
+                    : found.length === 0 ? <p className="px-2 py-2 text-[13px] text-slate-600">No account found.</p>
+                    : found.slice(0, 50).map(a => (
+                        <button key={a.id} type="button" onClick={() => onPick({ name: a.name, ids: a.allDocIds })} className={`block w-full text-left px-2 py-2 rounded-md text-[13px] text-slate-800 hover:bg-slate-100 cursor-pointer ${FOCUS}`}>
+                            {a.name}{a.group && <span className="text-slate-500"> · {a.group}</span>}
+                        </button>
+                    ))}
+                {found.length > 50 && <p className="px-2 py-2 text-[13px] text-slate-600">{found.length - 50} more. Type a name to find them.</p>}
+            </div>
+        </div>
+    );
+}
+
 /** Add a person (user = null) or change one. */
 function UserForm({ user, onClose, onSaved, onDeleted }) {
     const ids = useId();
@@ -109,7 +152,10 @@ function UserForm({ user, onClose, onSaved, onDeleted }) {
     const [role, setRole] = useState(user ? roleOf(user) : 'user');
     const [status, setStatus] = useState(user ? statusOf(user).id : 'active');
     const [tabs, setTabs] = useState(user ? user.allowedTabs || [] : DEFAULT_TABS);
-    const [limitedTo, setLimitedTo] = useState(user?.allowedAccount || '');
+    const [accountAccess, setAccountAccess] = useState(user?.allowedAccount ? 'one' : 'all');
+    const [picked, setPicked] = useState(user?.allowedAccount ? { name: user.allowedAccount, ids: user.allowedAccountIds || [] } : null);
+    const [accounts, setAccounts] = useState(null);
+    const [accountsError, setAccountsError] = useState('');
     const [confirmDelete, setConfirmDelete] = useState(false);
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState('');
@@ -119,6 +165,20 @@ function UserForm({ user, onClose, onSaved, onDeleted }) {
         window.addEventListener('keydown', onKey);
         return () => window.removeEventListener('keydown', onKey);
     }, [busy, onClose]);
+
+    const limited = role === 'user' && accountAccess === 'one';
+    useEffect(() => {
+        if (!limited || accounts) return;
+        getDocsCached(collection(db, 'accounts'), CACHE_KEYS.accounts)
+            .then(snap => setAccounts(mergeAccountDocs(snap)))
+            .catch(err => setAccountsError(authMessage(err)));
+    }, [limited, accounts]);
+
+    // The saved account as it is now: it may have been renamed, or saved by name only
+    const match = picked && accounts?.find(a => (picked.ids.length
+        ? a.allDocIds.some(id => picked.ids.includes(id))
+        : a.name.toLowerCase() === picked.name.trim().toLowerCase()));
+    const account = match ? { name: match.name, ids: match.allDocIds } : picked?.ids.length ? picked : null;
 
     const options = tabsFor(role);
     const chosen = options.filter(t => tabs.includes(t.id)).map(t => t.id);
@@ -141,15 +201,18 @@ function UserForm({ user, onClose, onSaved, onDeleted }) {
         const problem = (!user && !name.trim() ? 'Enter the person’s name.' : '')
             || (loginType !== 'google' ? usernameProblem(username) : '')
             || (passwordNeeded || password ? passwordProblem(password) : '')
-            || (role !== 'admin' && chosen.length === 0 ? 'Choose at least one tab.' : '');
+            || (limited && !account ? 'Choose the account they can open.' : '')
+            || (role !== 'admin' && !limited && chosen.length === 0 ? 'Choose at least one tab.' : '');
         if (problem) { setError(problem); return; }
 
         const access = {
             role,
             adminType: role === 'admin' ? 'primary' : role === 'secondary_admin' ? 'secondary' : null,
             status,
-            allowedTabs: role === 'admin' ? TABS.map(t => t.id) : chosen,
-            allowedAccount: role === 'admin' ? null : (limitedTo || null),
+            allowedTabs: role === 'admin' ? TABS.map(t => t.id) : limited ? ['accounts'] : chosen,
+            // firestore.rules open only these ids (at most 10: the app's voucher query limit)
+            allowedAccount: limited ? account.name : null,
+            allowedAccountIds: limited ? account.ids.slice(0, 10) : [],
         };
         run(async () => {
             const saved = user
@@ -233,10 +296,23 @@ function UserForm({ user, onClose, onSaved, onDeleted }) {
                     <div>
                         <span className={LABEL}>Role</span>
                         <Choice label="Role" options={ROLES} value={role} onChange={setRole} />
-                        <p className="mt-2 text-[13px] text-slate-600">{ROLES.find(r => r.id === role).hint}</p>
+                        {!limited && <p className="mt-2 text-[13px] text-slate-600">{ROLES.find(r => r.id === role).hint}</p>}
                     </div>
 
-                    {role !== 'admin' && (
+                    {role === 'user' && (
+                        <div>
+                            <span className={LABEL}>Accounts</span>
+                            <Choice label="Accounts" options={ACCOUNT_ACCESS} value={accountAccess} onChange={setAccountAccess} />
+                            {limited && (
+                                <div className="mt-3">
+                                    <AccountPicker id={`${ids}-account`} accounts={accounts} error={accountsError} selected={account} onPick={setPicked} />
+                                    <p className="mt-2 text-[13px] text-slate-600">They see only this account’s balance and statement, and cannot change anything.</p>
+                                </div>
+                            )}
+                        </div>
+                    )}
+
+                    {role !== 'admin' && !limited && (
                         <div role="group" aria-label="Tabs">
                             <div className="flex items-center justify-between mb-1.5">
                                 <span className="text-sm font-semibold text-slate-800">Tabs <span className="font-normal text-slate-600 tabular-nums">({chosen.length} of {options.length})</span></span>
@@ -266,14 +342,6 @@ function UserForm({ user, onClose, onSaved, onDeleted }) {
                                     );
                                 })}
                             </div>
-                        </div>
-                    )}
-
-                    {/* Old setting: firestore.rules give such a person no accounts at all */}
-                    {role !== 'admin' && limitedTo && (
-                        <div className="flex items-start justify-between gap-3 p-3 bg-amber-50 rounded-lg text-[13px] text-amber-900">
-                            <span>Limited to the account “{limitedTo}”. Accounts do not open for them while this limit is on.</span>
-                            <button type="button" onClick={() => setLimitedTo('')} className={`shrink-0 font-semibold underline cursor-pointer rounded ${FOCUS}`}>Remove limit</button>
                         </div>
                     )}
                 </div>

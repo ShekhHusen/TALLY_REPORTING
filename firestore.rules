@@ -21,10 +21,17 @@ service cloud.firestore {
     function isAdmin() {
       return active() && me().role in ['admin', 'secondary_admin'];
     }
-    // Not limited to a single account. Limited users get no books at all: the app's
-    // queries ask for every account, so a rule cannot cut the result down for them.
+    // Not limited to a single account
     function staff() {
       return active() && me().get('allowedAccount', null) in [null, ''];
+    }
+    // Limited to a single account: allowedAccountIds lists its document ids (more than one
+    // if the account has duplicates). These people only read, and only that account.
+    function limited() {
+      return active() && !(me().get('allowedAccount', null) in [null, '']);
+    }
+    function myAccounts() {
+      return me().get('allowedAccountIds', []);
     }
     function hasTab(ids) {
       return superRole() || me().get('allowedTabs', []).hasAny(ids);
@@ -72,9 +79,11 @@ service cloud.firestore {
     // ── Books ─────────────────────────────────────────────────
     match /accounts/{id} {
       allow read: if staff();
+      allow get: if limited() && id in myAccounts();
       allow write: if canWriteBooks();
       match /fiscalYears/{fyId} {
         allow read: if staff();
+        allow get: if limited() && id in myAccounts();
         allow write: if canWriteBooks();
       }
     }
@@ -82,7 +91,8 @@ service cloud.firestore {
       allow read: if staff(); // balances of every account for one year
     }
     match /transactions/{id} {
-      allow read: if staff();
+      allow read: if staff()
+        || (limited() && resource.data.involvedAccountIds.hasAny(myAccounts())); // in this order, or queries fail
       allow write: if canWriteBooks();
     }
     match /fiscalYears/{id} {

@@ -150,10 +150,14 @@ export default function AccountsTab({ updateTrigger, setUpdateTrigger, allowedAc
         const initData = async () => {
             setLoadingAccounts(true);
             try {
-                // Fetch both FYs and Accounts in parallel
+                // Fetch both FYs and Accounts in parallel.
+                // Limited users ask for their own account only; the rules refuse the full list.
                 const [fys, snap] = await Promise.all([
                     fetchFiscalYears(),
-                    getDocsCached(collection(db, 'accounts'), CACHE_KEYS.accounts)
+                    isRestrictedUser
+                        ? Promise.all((currentUser.allowedAccountIds || []).map(id => getDoc(doc(db, 'accounts', id))))
+                            .then(docs => docs.filter(d => d.exists()))
+                        : getDocsCached(collection(db, 'accounts'), CACHE_KEYS.accounts)
                 ]);
 
                 // Process FYs
@@ -170,9 +174,12 @@ export default function AccountsTab({ updateTrigger, setUpdateTrigger, allowedAc
                 }
 
                 // Process Accounts
-                setAllAccounts(mergeAccountDocs(snap));
+                const accounts = mergeAccountDocs(snap);
+                setAllAccounts(accounts);
+                if (accounts.length === 0 || !currentFyId) setLoadingAccounts(false); // no balances to wait for
             } catch (err) {
                 console.error("Error loading initial data:", err);
+                setLoadingAccounts(false);
             }
             // Not setting setLoadingAccounts(false) here because fetchAllFYBalances will trigger next and handle it
         };
@@ -189,6 +196,8 @@ export default function AccountsTab({ updateTrigger, setUpdateTrigger, allowedAc
             setLoadingAccounts(true);
             
             try {
+                // Only their own account: read its balance directly (the code in catch)
+                if (isRestrictedUser) throw new Error('limited to one account');
                 // Try optimized collectionGroup query
                 const q = query(
                     collectionGroup(db, 'fiscalYears'),
@@ -219,7 +228,7 @@ export default function AccountsTab({ updateTrigger, setUpdateTrigger, allowedAc
                 
                 setFyBalances(finalBalances);
             } catch (error) {
-                console.warn("CollectionGroup query failed (likely missing index). Falling back to chunked reads.", error);
+                if (!isRestrictedUser) console.warn("CollectionGroup query failed (likely missing index). Falling back to chunked reads.", error);
                 
                 // Fallback to legacy chunked approach
                 const balances = {};
@@ -248,7 +257,7 @@ export default function AccountsTab({ updateTrigger, setUpdateTrigger, allowedAc
             }
         };
         fetchAllFYBalances();
-    }, [selectedFY, allAccounts]);
+    }, [selectedFY, allAccounts, isRestrictedUser]);
 
     // When any filter or FY changes, reset to page 1
     useEffect(() => {
@@ -260,6 +269,7 @@ export default function AccountsTab({ updateTrigger, setUpdateTrigger, allowedAc
     };
 
     const isAccountIgnored = (acc) => {
+        if (isRestrictedUser) return false; // they have no button to bring it back
         const ignoredList = currentUser?.ignoredAccounts || [];
         if (ignoredList.includes(acc.id)) return true;
         if (acc.allDocIds && acc.allDocIds.some(id => ignoredList.includes(id))) return true;
@@ -311,10 +321,6 @@ export default function AccountsTab({ updateTrigger, setUpdateTrigger, allowedAc
             result = result.filter(a => !!fyBalances[a.id]);
         }
 
-        if (allowedAccount) {
-            result = result.filter(a => a.name.toLowerCase() === allowedAccount.toLowerCase());
-        }
-        
         if (verificationStatus === 'ignored') {
             result = result.filter(a => isAccountIgnored(a));
         } else if (showIgnored) {
@@ -356,7 +362,7 @@ export default function AccountsTab({ updateTrigger, setUpdateTrigger, allowedAc
         }
 
         return result;
-    }, [allAccounts, selectedFY, fyBalances, allowedAccount, showIgnored, skipZeroClosingBalance, searchTerm, selectedGroup, verificationStatus, minBalance, maxBalance, currentUser?.ignoredAccounts]);
+    }, [allAccounts, selectedFY, fyBalances, showIgnored, skipZeroClosingBalance, searchTerm, selectedGroup, verificationStatus, minBalance, maxBalance, currentUser?.ignoredAccounts]);
 
     const sortedAccounts = useMemo(() => {
         const sorted = [...filteredAccounts].sort((a, b) => {
@@ -527,7 +533,8 @@ export default function AccountsTab({ updateTrigger, setUpdateTrigger, allowedAc
             fyFiltered.sort((a, b) => new Date(a.date) - new Date(b.date));
 
             // Show today's account names (a ledger renamed in Tally keeps old names in saved vouchers)
-            setAccountTxns(await showCurrentNames(fyFiltered));
+            // Limited users cannot read the other accounts' names: keep the saved ones
+            setAccountTxns(isRestrictedUser ? fyFiltered : await showCurrentNames(fyFiltered));
             setHasMoreTxns(false);
 
         } catch (err) {
@@ -1598,7 +1605,8 @@ export default function AccountsTab({ updateTrigger, setUpdateTrigger, allowedAc
                                                     )}
                                                 </td>
                                                 <td className="px-4 py-2 text-center whitespace-nowrap flex gap-2 justify-center">
-                                                    {!bal.verifiedBy && (
+                                                    {isRestrictedUser && '-'}
+                                                    {!isRestrictedUser && !bal.verifiedBy && (
                                                         <button 
                                                             onClick={(e) => { e.stopPropagation(); handleVerify(acc); }}
                                                             className="text-blue-600 hover:text-blue-800 text-xs font-medium px-2 py-1 border border-blue-200 rounded hover:bg-blue-50 transition"
@@ -1713,16 +1721,6 @@ export default function AccountsTab({ updateTrigger, setUpdateTrigger, allowedAc
                                                             <Eye size={16} />
                                                             <span>Statement</span>
                                                         </button>
-                                                        {!bal.verifiedBy && (
-                                                            <button
-                                                                onClick={(e) => { e.stopPropagation(); handleVerify(acc); }}
-                                                                className="flex items-center justify-center py-2.5 px-3 bg-green-50 hover:bg-green-100 text-green-700 rounded-xl transition border border-green-200 shadow-xs font-bold text-xs gap-1.5 cursor-pointer"
-                                                                title="Mark as Verified"
-                                                            >
-                                                                <Check size={16} />
-                                                                <span>Verify</span>
-                                                            </button>
-                                                        )}
                                                     </div>
                                                 ) : (
                                                     <div className={`grid ${!bal.verifiedBy ? 'grid-cols-5' : 'grid-cols-4'} gap-1.5 mt-3`}>
