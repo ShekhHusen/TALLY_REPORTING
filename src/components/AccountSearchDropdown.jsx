@@ -3,42 +3,29 @@ import { db } from '../firebase';
 import { collection } from 'firebase/firestore';
 import { getDocsCached, CACHE_KEYS } from '../utils/firestoreCache';
 
-// Cached account names so we only fetch once across all instances
-let cachedAccountNames = null;
-let cachePromise = null;
-
+// Names come from the shared accounts cache (usually no server read), read again each time
+// the list opens — so an account renamed by Tally sync shows its new name without a reload.
+// Each item: { name, earlier: lowercase names from before a Tally rename }
 const fetchAllAccountNames = async () => {
-    if (cachedAccountNames) return cachedAccountNames;
-    if (cachePromise) return cachePromise;
-
-    cachePromise = (async () => {
-        const snap = await getDocsCached(collection(db, 'accounts'), CACHE_KEYS.accounts);
-        const nameMap = new Map();
-        snap.forEach(d => {
-            const data = d.data();
-            if (data.name && data.name.trim()) {
-                const trimmed = data.name.trim();
-                const lower = trimmed.toLowerCase();
-                if (!nameMap.has(lower)) {
-                    nameMap.set(lower, trimmed);
-                }
-            }
+    const snap = await getDocsCached(collection(db, 'accounts'), CACHE_KEYS.accounts);
+    const byLower = new Map();
+    snap.forEach(d => {
+        const data = d.data();
+        const name = (data.name || '').trim();
+        if (!name) return;
+        const lower = name.toLowerCase();
+        const item = byLower.get(lower) || { name, earlier: [] };
+        (data.previousNames || []).forEach(p => {
+            const k = (p || '').trim().toLowerCase();
+            if (k && k !== lower && !item.earlier.includes(k)) item.earlier.push(k);
         });
-        const uniqueNames = Array.from(nameMap.values());
-        uniqueNames.sort((a, b) => a.localeCompare(b));
-        cachedAccountNames = uniqueNames;
-        cachePromise = null;
-        return uniqueNames;
-    })();
-
-    return cachePromise;
+        byLower.set(lower, item);
+    });
+    return [...byLower.values()].sort((a, b) => a.name.localeCompare(b.name));
 };
 
-// Call this to invalidate cache when new accounts are imported
-export const invalidateAccountNamesCache = () => {
-    cachedAccountNames = null;
-    cachePromise = null;
-};
+// Kept for callers that clear it after an import (the shared cache handles freshness now)
+export const invalidateAccountNamesCache = () => {};
 
 export default function AccountSearchDropdown({ value, onChange, placeholder = "Search account...", className = "" }) {
     const [allNames, setAllNames] = useState([]);
@@ -47,9 +34,8 @@ export default function AccountSearchDropdown({ value, onChange, placeholder = "
     const containerRef = useRef(null);
     const inputRef = useRef(null);
 
-    useEffect(() => {
-        fetchAllAccountNames().then(names => setAllNames(names));
-    }, []);
+    const loadNames = () => { fetchAllAccountNames().then(setAllNames).catch(() => {}); };
+    useEffect(loadNames, []);
 
     // Sync external value changes
     useEffect(() => {
@@ -70,7 +56,8 @@ export default function AccountSearchDropdown({ value, onChange, placeholder = "
     const filtered = useMemo(() => {
         if (!inputValue) return allNames;
         const lower = inputValue.toLowerCase();
-        return allNames.filter(name => name.toLowerCase().includes(lower));
+        // an earlier name (before a Tally rename) finds the account under its new name
+        return allNames.filter(a => a.name.toLowerCase().includes(lower) || a.earlier.some(e => e.includes(lower)));
     }, [allNames, inputValue]);
 
     const handleInputChange = (e) => {
@@ -87,6 +74,7 @@ export default function AccountSearchDropdown({ value, onChange, placeholder = "
     };
 
     const handleFocus = () => {
+        loadNames();
         setIsOpen(true);
     };
 
@@ -124,10 +112,11 @@ export default function AccountSearchDropdown({ value, onChange, placeholder = "
                     {filtered.length === 0 ? (
                         <div className="px-3 py-3 text-sm text-gray-500 text-center font-medium">No accounts found</div>
                     ) : (
-                        filtered.map((name, idx) => (
+                        filtered.map(({ name, earlier }) => (
                             <button
-                                key={idx}
+                                key={name}
                                 onClick={() => handleSelect(name)}
+                                title={earlier.length ? `Earlier: ${earlier.join(', ')}` : undefined}
                                 className={`block w-full text-left px-3 py-2 text-sm rounded-lg transition-colors ${
                                     name === inputValue ? 'bg-blue-50 text-blue-700 font-bold' : 'text-gray-700 hover:bg-gray-50 font-medium'
                                 }`}

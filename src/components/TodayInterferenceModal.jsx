@@ -8,6 +8,8 @@ import {
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import { getCurrentFYObject } from '../utils/fiscalYear';
+import { loadAccountNames, searchNamesFor } from '../utils/accountNames';
+import { withCurrentNames } from '../utils/accountRefs';
 
 const formatCurrency = (amount) => {
     return Number(amount || 0).toLocaleString('en-IN', {
@@ -99,6 +101,10 @@ export default function TodayInterferenceModal({
                 txnsSnap.forEach(d => {
                     periodTxns.push({ id: d.id, ...d.data() });
                 });
+
+                // Show today's account names (old vouchers keep names from before a Tally rename)
+                const { idToName, oldToCurrent } = await loadAccountNames().catch(() => ({ idToName: new Map(), oldToCurrent: new Map() }));
+                for (let i = 0; i < periodTxns.length; i++) periodTxns[i] = withCurrentNames(periodTxns[i], idToName, oldToCurrent);
 
                 // Sort period transactions chronologically
                 periodTxns.sort((a, b) => (a.date || '').localeCompare(b.date || ''));
@@ -317,11 +323,11 @@ export default function TodayInterferenceModal({
                         try {
                             const qPrior = query(
                                 collection(db, 'transactions'),
-                                where('involvedAccountsLower', 'array-contains', item.key)
+                                where('involvedAccountsLower', 'array-contains-any', await searchNamesFor(item.key))
                             );
                             const priorSnap = await getDocs(qPrior);
                             priorSnap.forEach(docSnap => {
-                                const t = docSnap.data();
+                                const t = withCurrentNames(docSnap.data(), idToName, oldToCurrent);
                                 if (t.date >= fyStartDate && t.date < startDate) {
                                     // Check debit entries
                                     if (t.allDebitEntries && t.allDebitEntries.length > 0) {

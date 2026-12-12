@@ -29,7 +29,10 @@ import { doc, setDoc } from 'firebase/firestore';
 import { fetchFiscalYears, getCurrentFYObject } from '../utils/fiscalYear';
 import TallyFirestorePushModal from './TallyFirestorePushModal';
 import TallyCompareView from './TallyCompareView';
+import TallyMirrorCard from './TallyMirrorCard';
+import AccountIdMigrationCard from './AccountIdMigrationCard';
 import { executeFirestorePush } from '../utils/tallyFirestorePush';
+import { toISODate } from '../utils/datePresets';
 import {
     RefreshCw, Wifi, WifiOff, Loader2, Building2, Search,
     ChevronDown, ChevronUp, Trash2, HardDrive, Download,
@@ -110,8 +113,8 @@ export default function TallySyncTab({ currentUser, setUpdateTrigger }) {
     const [showPushModal, setShowPushModal] = useState(false);
 
     // ── Transaction Date Range ──
-    const [txnDateFrom, setTxnDateFrom] = useState('2024-04-01');
-    const [txnDateTo, setTxnDateTo] = useState('2027-03-31');
+    const [txnDateFrom, setTxnDateFrom] = useState(() => toISODate(new Date()));
+    const [txnDateTo, setTxnDateTo] = useState(() => toISODate(new Date()));
 
     // ── Sync states ──
     const [syncingMasters, setSyncingMasters] = useState(false);
@@ -1067,15 +1070,31 @@ export default function TallySyncTab({ currentUser, setUpdateTrigger }) {
                     {/* ───────────────────────────────────────────────────────── */}
                     {activeSubTab === 'dashboard' && (
                         <div className="p-4 sm:p-6 space-y-5 max-w-7xl mx-auto">
+                            <TallyMirrorCard
+                                key={activeFY?.id || 'none'}
+                                connected={connectionStatus === 'connected'}
+                                companyName={selectedCompany}
+                                tallyUrl={tallyUrl}
+                                fy={activeFY}
+                                currentUser={currentUser}
+                                onDataChanged={() => setUpdateTrigger && setUpdateTrigger(prev => prev + 1)}
+                                onOpenCompare={() => setActiveSubTab('compare')}
+                            />
+
+                            <AccountIdMigrationCard
+                                connected={connectionStatus === 'connected'}
+                                companyName={selectedCompany}
+                                tallyUrl={tallyUrl}
+                            />
                             
                             {/* Remote device: pairing code needed once */}
                             {tally.status === 'unauthorized' && (
                                 <div className="flex flex-col sm:flex-row sm:items-center gap-3 bg-amber-50 border border-amber-300 rounded-2xl p-4">
                                     <ShieldCheck className="w-6 h-6 text-amber-600 shrink-0" />
                                     <div className="flex-1 text-xs space-y-1">
-                                        <p className="font-bold text-amber-900">Tally PC mil gaya — is device ko ek baar pair karein</p>
+                                        <p className="font-bold text-amber-900">Tally PC found — pair this device once</p>
                                         <p className="text-amber-800">
-                                            Tally wale computer par <strong>Tally Sync → Configure → Remote Access</strong> me pairing code dikhega. Use yahan paste karein. Ye sirf ek baar karna hai.
+                                            On the Tally computer, open <strong>Tally Sync → Configure → Remote Access</strong> to see the pairing code. Paste it here — you only need to do this once.
                                         </p>
                                     </div>
                                     <form
@@ -1112,28 +1131,28 @@ export default function TallySyncTab({ currentUser, setUpdateTrigger }) {
                                         {tally.status === 'proxy-offline' ? (
                                             <>
                                                 <p className="font-bold text-rose-800">
-                                                    {tally.publishedTunnelUrl ? 'Tally PC se connection nahi ho pa raha' : 'Tally proxy is not running on this PC'}
+                                                    {tally.publishedTunnelUrl ? 'Cannot reach the Tally PC' : 'Tally proxy is not running on this PC'}
                                                 </p>
                                                 {tally.publishedTunnelUrl && (
                                                     <p className="text-rose-700">
-                                                        Doosre device se: Tally wale PC par TallyPrime khula aur internet chalu hona chahiye. Tally khulte hi ye page khud connect ho jayega.
+                                                        From another device: TallyPrime must be open on the Tally PC and that PC must be online. This page connects by itself as soon as Tally is open.
                                                     </p>
                                                 )}
                                                 <p className="text-rose-700">
-                                                    Bas TallyPrime kholiye — TDL proxy ko apne aap start kar dega aur ye page khud connect ho jayega.
-                                                    Proxy manually chalane ke liye Tally me <kbd className="bg-white border border-rose-200 px-1 py-0.5 rounded font-bold">W</kbd> → <kbd className="bg-white border border-rose-200 px-1 py-0.5 rounded font-bold">F5</kbd> dabayein.
+                                                    Just open TallyPrime — the connector starts the proxy automatically and this page connects by itself.
+                                                    To start the proxy manually, press <kbd className="bg-white border border-rose-200 px-1 py-0.5 rounded font-bold">W</kbd> → <kbd className="bg-white border border-rose-200 px-1 py-0.5 rounded font-bold">F5</kbd> in Tally.
                                                 </p>
                                                 <p className="text-rose-600/90">
-                                                    Chrome agar <strong>"Access other apps and services on this device"</strong> / local network permission puche to <strong>Allow</strong> karein (sirf ek baar).
+                                                    If Chrome asks for <strong>"Access other apps and services on this device"</strong> / local network permission, click <strong>Allow</strong> (only once).
                                                 </p>
                                             </>
                                         ) : (
                                             <>
                                                 <p className="font-bold text-slate-800">Proxy is running — waiting for TallyPrime</p>
                                                 <p className="text-slate-600">
-                                                    TallyPrime kholte hi connection apne aap ho jayega. Agar Tally khula hai phir bhi connect nahi ho raha, to Tally me
+                                                    The connection happens automatically once TallyPrime is open. If Tally is open but still not connecting, go to
                                                     {' '}<kbd className="bg-white border border-slate-300 px-1 py-0.5 rounded font-bold">F1 &gt; Settings &gt; Connectivity</kbd>{' '}
-                                                    me "TallyPrime acts as: Server/Both" aur Port <strong>9000</strong> set karein.
+                                                    in Tally and set "TallyPrime acts as: Server/Both" and Port <strong>9000</strong>.
                                                 </p>
                                             </>
                                         )}

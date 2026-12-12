@@ -11,13 +11,15 @@ import autoTable from "jspdf-autotable";
 import * as XLSX from 'xlsx';
 import { X, FileText, Download, ChevronUp, ChevronDown, Calculator, Calendar, CheckSquare, Square, Percent, AlertCircle, Clock, TrendingUp, Maximize2, Minimize2 } from 'lucide-react';
 import { calculateAccountInterestStatement } from '../utils/interestCalculation';
+import { accountMatcher, amountsForAccount } from '../utils/accountRefs';
+import { showCurrentNames, searchNamesFor } from '../utils/accountNames';
 import { calculateAccountAging } from '../utils/agingCalculation';
 import { calculateAccountCashFlow } from '../utils/cashFlowCalculation';
 import AccountAgingView from './AccountAgingView';
 import AccountCashFlowView from './AccountCashFlowView';
 import { isRestrictedAccountUser } from './UserManagementTab';
 import { DEFAULT_DATE_PRESET, getPresetRange, getPresetLabel, formatShortDate, isMobileViewport, sliceStatementByRange, makeRangeOpeningRow, getVoucherTypes, filterByVoucherType, sumStatementTotals } from '../utils/datePresets';
-import { DatePresetTabs, DateRangeStrip, StatementOptionsSheet, OptionsButton, VoucherTypeSelect } from './StatementControls';
+import { DatePresetSelect, DateRangeStrip, StatementOptionsSheet, OptionsButton, VoucherTypeSelect } from './StatementControls';
 
 const formatCurrency = (num) => {
     const formatted = new Intl.NumberFormat('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(Math.abs(num) || 0);
@@ -302,7 +304,8 @@ export default function AccountStatementModal({ isOpen, onClose, accountName, ac
             const txns = [];
             snap.forEach(d => txns.push({ id: d.id, ...d.data() }));
 
-            setRawTransactions(txns);
+            // Show today's account names (a ledger renamed in Tally keeps old names in saved vouchers)
+            setRawTransactions(await showCurrentNames(txns));
             setHasMoreTxns(false);
         } catch (err) {
             console.error("Error fetching transactions for statement:", err);
@@ -346,28 +349,12 @@ export default function AccountStatementModal({ isOpen, onClose, accountName, ac
         const obType = fyData?.openingBalanceType || '';
         let runningVal = obType === 'Cr' ? -ob : ob;
 
-        const accNameLower = (accountName || '').trim().toLowerCase();
+        // Entries are matched by account id first, then by name (older data)
+        const matcher = accountMatcher({ ...accountData, name: accountData?.name || accountName });
         const sorted = [...transactions].sort((a, b) => new Date(a.date) - new Date(b.date));
 
         return sorted.map(t => {
-            let debAmt = 0;
-            let credAmt = 0;
-
-            if (t.allDebitEntries && t.allDebitEntries.length > 0) {
-                debAmt = t.allDebitEntries
-                    .filter(e => e.name && e.name.trim().toLowerCase() === accNameLower)
-                    .reduce((sum, e) => sum + parseFloat(e.amount || 0), 0);
-            } else if (t.debitAccount && t.debitAccount.trim().toLowerCase() === accNameLower) {
-                debAmt = parseFloat(t.debitAmount || 0);
-            }
-
-            if (t.allCreditEntries && t.allCreditEntries.length > 0) {
-                credAmt = t.allCreditEntries
-                    .filter(e => e.name && e.name.trim().toLowerCase() === accNameLower)
-                    .reduce((sum, e) => sum + parseFloat(e.amount || 0), 0);
-            } else if (t.creditAccount && t.creditAccount.trim().toLowerCase() === accNameLower) {
-                credAmt = parseFloat(t.creditAmount || 0);
-            }
+            const { debit: debAmt, credit: credAmt } = amountsForAccount(t, matcher);
 
             runningVal = runningVal + debAmt - credAmt;
 
@@ -379,7 +366,7 @@ export default function AccountStatementModal({ isOpen, onClose, accountName, ac
                 runningBalanceType: runningVal < 0 ? 'Cr' : (runningVal > 0 ? 'Dr' : '')
             };
         });
-    }, [transactions, fyData, accountName]);
+    }, [transactions, fyData, accountName, accountData]);
 
     // --- Date range preset (Statement view) ---
     // Running balances are always computed over the full selected FYs, so a range's
@@ -917,7 +904,7 @@ export default function AccountStatementModal({ isOpen, onClose, accountName, ac
                 const lowerName = accountName.trim().toLowerCase();
                 const q = query(
                     collection(db, 'transactions'),
-                    where('involvedAccountsLower', 'array-contains', lowerName)
+                    where('involvedAccountsLower', 'array-contains-any', await searchNamesFor(accountName || lowerName))
                 );
                 const snap = await getDocs(q);
                 snap.forEach(d => allTxns.push({ id: d.id, ...d.data() }));
@@ -1091,7 +1078,7 @@ export default function AccountStatementModal({ isOpen, onClose, accountName, ac
 
                             {/* Date range presets (desktop/tablet; mobile uses the Options sheet) */}
                             {viewMode === 'statement' && (
-                                <DatePresetTabs value={datePreset} onChange={setDatePreset} className="hidden md:flex" />
+                                <DatePresetSelect value={datePreset} onChange={setDatePreset} className="hidden md:block" />
                             )}
                             {viewMode === 'statement' && (
                                 <VoucherTypeSelect voucherTypes={statementVoucherTypes} value={voucherType} onChange={setVoucherType} className="hidden md:block" />
@@ -1164,6 +1151,7 @@ export default function AccountStatementModal({ isOpen, onClose, accountName, ac
                             <h2 className="text-xl sm:text-2xl font-black text-slate-900 tracking-tight truncate" title={accountName}>
                                 {accountName}
                             </h2>
+                            <TallySyncBadge fyData={latestFyData || fyData} />
                             {viewMode === 'interest' && (
                                 <span className="bg-indigo-100 text-indigo-800 text-xs px-2.5 py-0.5 rounded-full font-bold shrink-0">
                                     Interest Calculation
@@ -1731,5 +1719,30 @@ export default function AccountStatementModal({ isOpen, onClose, accountName, ac
                 onExportExcel={exportToExcel}
             />
         </div>
+    );
+}
+
+/** "Matches Tally" badge from the FY doc the mirror sync writes (no extra reads). */
+function TallySyncBadge({ fyData }) {
+    if (!fyData || typeof fyData.inSync !== 'boolean') return null;
+    const when = fyData.tallyCheckedAt
+        ? new Date(fyData.tallyCheckedAt).toLocaleString('en-IN', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', hour12: true })
+        : '';
+    const tc = Number(fyData.tallyClosing) || 0;
+    const tallyText = `${Math.abs(tc).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${tc < 0 ? 'Cr' : tc > 0 ? 'Dr' : ''}`.trim();
+    return fyData.inSync ? (
+        <span
+            className="bg-emerald-100 text-emerald-800 text-[10px] sm:text-xs px-2 py-0.5 rounded-full font-bold shrink-0"
+            title={`This FY's closing matches Tally${when ? ` (checked: ${when})` : ''}`}
+        >
+            ✓ Matches Tally
+        </span>
+    ) : (
+        <span
+            className="bg-rose-100 text-rose-800 text-[10px] sm:text-xs px-2 py-0.5 rounded-full font-bold shrink-0"
+            title={`Tally closing: ${tallyText}${when ? ` (checked: ${when})` : ''}. Run Tally Sync → Sync now, or check the Compare tab.`}
+        >
+            ⚠ Does not match Tally
+        </span>
     );
 }

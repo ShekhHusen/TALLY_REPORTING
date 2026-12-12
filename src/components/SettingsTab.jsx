@@ -1,7 +1,8 @@
 import React, { useState, useEffect } from 'react';
 import { db } from '../firebase';
 import { collection, getDocs, doc, setDoc, deleteDoc, writeBatch } from 'firebase/firestore';
-import { X, Plus, Calendar, Trash2 } from 'lucide-react';
+import { X, Plus, Calendar, Trash2, Lock, Unlock } from 'lucide-react';
+import { invalidateCache, CACHE_KEYS } from '../utils/firestoreCache';
 
 export default function SettingsTab({ currentUser }) {
     const [fiscalYears, setFiscalYears] = useState([]);
@@ -69,6 +70,23 @@ export default function SettingsTab({ currentUser }) {
         }
     };
 
+    // Locked FY: the Tally mirror sync never runs on it (closed year, read from Firebase only)
+    const handleToggleLock = async (fy) => {
+        const next = !fy.locked;
+        const msg = next
+            ? `Lock ${fy.name}? Tally sync will stop for this FY — its data will be shown from Firebase only.`
+            : `Unlock ${fy.name}? Tally sync will keep this FY matching Tally again.`;
+        if (!window.confirm(msg)) return;
+        try {
+            await setDoc(doc(db, 'fiscalYears', fy.id), { locked: next }, { merge: true });
+            invalidateCache(CACHE_KEYS.fiscalYears);
+            fetchFiscalYears();
+        } catch (error) {
+            console.error('Error locking FY:', error);
+            alert('Could not change the FY lock.');
+        }
+    };
+
     const handleDeleteFY = async (id, name) => {
         if (!window.confirm(`Are you sure you want to delete ${name}? Make sure no data is actively using this FY.`)) return;
         try {
@@ -131,11 +149,22 @@ export default function SettingsTab({ currentUser }) {
                             <tbody className="bg-white divide-y divide-slate-50">
                                 {fiscalYears.map(fy => (
                                     <tr key={fy.id} className="hover:bg-slate-50/50 transition-colors group">
-                                        <td className="px-6 py-3 font-bold text-slate-900">{fy.name}</td>
+                                        <td className="px-6 py-3 font-bold text-slate-900">
+                                            {fy.name}
+                                            {fy.locked && <span className="ml-2 inline-flex items-center gap-1 text-[10px] font-extrabold bg-slate-100 text-slate-600 px-1.5 py-0.5 rounded-full align-middle"><Lock size={10} /> Locked</span>}
+                                        </td>
                                         <td className="px-6 py-3 font-medium text-slate-600">{fy.startDate}</td>
                                         <td className="px-6 py-3 font-medium text-slate-600">{fy.endDate}</td>
                                         <td className="hidden sm:table-cell px-6 py-3 text-slate-500 text-xs font-medium">{fy.createdBy}</td>
-                                        <td className="px-6 py-3 text-right">
+                                        <td className="px-6 py-3 text-right whitespace-nowrap">
+                                            <button
+                                                onClick={() => handleToggleLock(fy)}
+                                                className="inline-flex items-center justify-center bg-slate-50 hover:bg-slate-100 text-slate-700 px-3 py-1.5 rounded-lg text-xs font-bold transition-colors gap-1.5 mr-2"
+                                                title={fy.locked ? 'Unlock: Tally sync will run again' : 'Lock: close this FY, Tally sync will stop'}
+                                            >
+                                                {fy.locked ? <Unlock size={14} className="stroke-[2.5]" /> : <Lock size={14} className="stroke-[2.5]" />}
+                                                <span className="hidden sm:inline">{fy.locked ? 'Unlock' : 'Lock'}</span>
+                                            </button>
                                             <button 
                                                 onClick={() => handleDeleteFY(fy.id, fy.name)}
                                                 className="inline-flex items-center justify-center bg-rose-50 hover:bg-rose-100 text-rose-600 px-3 py-1.5 rounded-lg text-xs font-bold transition-colors gap-1.5 opacity-80 group-hover:opacity-100"

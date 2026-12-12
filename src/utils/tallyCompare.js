@@ -20,6 +20,8 @@ import { getDocsCached, CACHE_KEYS } from './firestoreCache';
 import { fetchLedgerBalancesAsOn, fetchLedgerVouchers, fetchVouchers, toTallyDate } from './tallyService';
 import { executeFirestorePush } from './tallyFirestorePush';
 import { voucherSignature } from './voucherRecord';
+import { accountMatcher, amountsForAccount, entryBelongs } from './accountRefs';
+import { showCurrentNames } from './accountNames';
 
 export const BALANCE_TOLERANCE = 0.5; // ₹ — ignore paise rounding
 
@@ -81,6 +83,8 @@ export function mergeAccountDocs(snap) {
             verifiedAt: data.verifiedAt || existing.verifiedAt || null,
             isNewAutoCreated: existing.isNewAutoCreated && data.isNewAutoCreated,
             allDocIds,
+            previousNames: [...new Set([...(existing.previousNames || []), ...(data.previousNames || [])])],
+            tallyGuids: [...new Set([...(existing.tallyGuids || []), ...(data.tallyGuids || [])])],
         });
     });
     return Array.from(accMap.values()).sort((a, b) => a.name.localeCompare(b.name));
@@ -112,19 +116,31 @@ function pickFyDoc(account, fyByAccountId) {
  * @returns {Promise<{ accounts: Array, fyByAccountId: Map<string, object> }>}
  */
 export async function loadAppBalances(fy, { force = false } = {}) {
-    const [accSnap, fySnap] = await Promise.all([
-        getDocsCached(collection(db, 'accounts'), CACHE_KEYS.accounts, { force }),
-        getDocsCached(
+    const accSnap = await getDocsCached(collection(db, 'accounts'), CACHE_KEYS.accounts, { force });
+    const fyByAccountId = new Map();
+    try {
+        const fySnap = await getDocsCached(
             query(collectionGroup(db, 'fiscalYears'), where('fyId', '==', fy.id)),
             CACHE_KEYS.fyBalances(fy.id),
             { force }
-        ),
-    ]);
-    const fyByAccountId = new Map();
-    fySnap.forEach(d => {
-        const parentId = d.ref.parent?.parent?.id;
-        if (parentId) fyByAccountId.set(parentId, d.data());
-    });
+        );
+        fySnap.forEach(d => {
+            const parentId = d.ref.parent?.parent?.id;
+            if (parentId) fyByAccountId.set(parentId, d.data());
+        });
+    } catch (e) {
+        // Firestore project without the collection-group index on fiscalYears.fyId:
+        // read each account's FY doc instead (same data, one read per account)
+        if (e?.code !== 'failed-precondition') throw e;
+        console.warn('fiscalYears collection-group index missing — reading FY docs one by one.', e.message);
+        const ids = [];
+        accSnap.forEach(d => ids.push(d.id));
+        for (let i = 0; i < ids.length; i += 50) {
+            const chunk = ids.slice(i, i + 50);
+            const snaps = await Promise.all(chunk.map(id => getDoc(doc(db, 'accounts', id, 'fiscalYears', fy.id))));
+            snaps.forEach((snap, j) => { if (snap.exists()) fyByAccountId.set(chunk[j], snap.data()); });
+        }
+    }
     return { accounts: mergeAccountDocs(accSnap), fyByAccountId };
 }
 
@@ -150,7 +166,8 @@ export async function loadAccountFyBalance(account, fy) {
 export async function loadTallyBalances(companyName, tallyUrl, fy) {
     // Proxy runs Tally requests one at a time anyway — do them in order.
     const atStart = await fetchLedgerBalancesAsOn(companyName, addDays(fy.startDate, -1), tallyUrl);
-    const atEnd = await fetchLedgerBalancesAsOn(companyName, fy.endDate, tallyUrl);
+    // From the FY start, so income/expense ledgers give the whole FY (not just the last day)
+    const atEnd = await fetchLedgerBalancesAsOn(companyName, fy.endDate, tallyUrl, { fromIso: fy.startDate });
 
     const openingByKey = new Map();
     let anyStartBalance = false;
@@ -172,7 +189,10 @@ export async function loadTallyBalances(companyName, tallyUrl, fy) {
             : (openingByKey.get(key) || 0);
         map.set(key, {
             name: l.name,
+            guid: l.guid || '',
             group: l.group || '',
+            address: l.address || '',
+            contact: l.contact || '',
             opening: round2(opening),
             closing: round2(toSigned(l.closingBalance, l.closingBalanceType)),
         });
@@ -193,12 +213,22 @@ export async function loadTallyBalances(companyName, tallyUrl, fy) {
 export function compareBalances(tallyMap, accounts, fyByAccountId) {
     const compared = accounts.filter(a => !IGNORED_LEDGERS.has(lower(a.name)));
     const appByKey = new Map(compared.map(a => [lower(a.name), a]));
-    const keys = new Set([...tallyMap.keys(), ...appByKey.keys()]);
+    const appByGuid = new Map();
+    compared.forEach(a => (a.tallyGuids || []).forEach(g => appByGuid.set(g, a)));
+
+    // Tally ledger ↔ app account: by Tally GUID first (survives renames), then by name
+    const pairs = [];
+    const used = new Set();
+    for (const [key, t] of tallyMap) {
+        let account = (t.guid && appByGuid.get(t.guid)) || appByKey.get(key) || null;
+        if (account && used.has(account)) account = null;
+        if (account) used.add(account);
+        pairs.push([key, t, account]);
+    }
+    compared.forEach(a => { if (!used.has(a)) pairs.push([lower(a.name), null, a]); });
     const rows = [];
 
-    for (const key of keys) {
-        const t = tallyMap.get(key) || null;
-        const account = appByKey.get(key) || null;
+    for (const [key, t, account] of pairs) {
         const app = account ? appBalanceFromFyDoc(pickFyDoc(account, fyByAccountId)) : null;
 
         let status;
@@ -307,14 +337,14 @@ export async function fetchTallyAccountVouchers(companyName, tallyUrl, ledgerNam
 
     try {
         onProgress('Fetching this ledger\'s vouchers from Tally...');
-        const list = keep(await fetchLedgerVouchers(companyName, ledgerName, fy.startDate, fy.endDate, tallyUrl));
+        const list = keep(await fetchLedgerVouchers(companyName, ledgerName, fy.startDate, fy.endDate, tallyUrl, { onProgress }));
         if (!differs(movementOf(list), expectedMovement)) return { vouchers: list, source: 'ledger' };
     } catch (e) {
         console.warn('Ledger Vouchers export failed, using full FY export:', e);
     }
 
     onProgress('Fetching all FY vouchers from Tally (slower, more complete)...');
-    const all = await fetchVouchers(companyName, toTallyDate(fy.startDate), toTallyDate(fy.endDate), tallyUrl);
+    const all = await fetchVouchers(companyName, toTallyDate(fy.startDate), toTallyDate(fy.endDate), tallyUrl, { onProgress });
     return { vouchers: keep(all), source: 'fy' };
 }
 
@@ -328,17 +358,33 @@ export async function loadAppAccountVouchers(account, fy) {
     }
     if (byId.size === 0) {
         // Older records may lack involvedAccountIds
-        const snap = await getDocs(query(collection(db, 'transactions'), where('involvedAccountsLower', 'array-contains', lower(account.name))));
+        // (current name + names from before a Tally rename)
+        const names = [...new Set([account.name, ...(account.previousNames || [])].map(lower).filter(Boolean))].slice(0, 30);
+        const snap = await getDocs(query(collection(db, 'transactions'), where('involvedAccountsLower', 'array-contains-any', names)));
         snap.forEach(d => byId.set(d.id, { id: d.id, ...d.data() }));
     }
-    return [...byId.values()].filter(t => inFY(t, fy) && involves(t, account.name));
+    const m = accountMatcher(account);
+    const mine = [...byId.values()].filter(t => {
+        if (!inFY(t, fy)) return false;
+        const { debit, credit } = entriesOf(t);
+        return [...debit, ...credit].some(e => entryBelongs(e, m)) || involves(t, account.name);
+    });
+    // Current names, so a ledger renamed in Tally does not make every voucher 'changed'
+    return showCurrentNames(mine);
 }
 
 /**
  * @returns {{ rows: Array, counts: object, tallyTotals: {debit, credit}, appTotals: {debit, credit} }}
  * row.status: 'match' | 'matchOtherId' | 'changed' | 'missing' | 'extra'
  */
-export function compareAccountVouchers(tallyTxns, appTxns, ledgerName) {
+export function compareAccountVouchers(tallyTxns, appTxns, ledgerName, account = null) {
+    // App side: by account id first (a saved entry may carry an older name), Tally side: by name
+    const m = account ? accountMatcher({ ...account, name: account.name || ledgerName }) : null;
+    const appAmounts = (t) => {
+        if (!m) return ledgerAmounts(t, ledgerName);
+        const x = amountsForAccount(t, m);
+        return { debit: round2(x.debit), credit: round2(x.credit), net: round2(x.debit - x.credit) };
+    };
     const tallyActive = tallyTxns.filter(t => !t.isCancelled);
     const tallyCancelledIds = new Set(tallyTxns.filter(t => t.isCancelled).map(t => t.id));
     const appById = new Map(appTxns.map(t => [t.id, t]));
@@ -348,7 +394,7 @@ export function compareAccountVouchers(tallyTxns, appTxns, ledgerName) {
     const makeRow = (status, tallyTxn, appTxn) => {
         const base = tallyTxn || appTxn;
         const tA = tallyTxn ? ledgerAmounts(tallyTxn, ledgerName) : null;
-        const aA = appTxn ? ledgerAmounts(appTxn, ledgerName) : null;
+        const aA = appTxn ? appAmounts(appTxn) : null;
         return {
             id: base.id,
             date: base.date || '',
@@ -376,16 +422,17 @@ export function compareAccountVouchers(tallyTxns, appTxns, ledgerName) {
     });
 
     // 2) Older records saved under another id: same date + type + number + amount
-    const fallbackKey = (t) => `${t.date}|${lower(t.type)}|${String(t.voucherNo || t.voucherNumber || '').trim()}|${ledgerAmounts(t, ledgerName).net}`;
+    const fallbackKey = (t, amounts) => `${t.date}|${lower(t.type)}|${String(t.voucherNo || t.voucherNumber || '').trim()}|${amounts(t).net}`;
+    const tallyAmounts = (t) => ledgerAmounts(t, ledgerName);
     const appByKey = new Map();
     appTxns.forEach(a => {
         if (usedApp.has(a.id)) return;
-        const k = fallbackKey(a);
+        const k = fallbackKey(a, appAmounts);
         if (!appByKey.has(k)) appByKey.set(k, []);
         appByKey.get(k).push(a);
     });
     pending.forEach(t => {
-        const list = appByKey.get(fallbackKey(t));
+        const list = appByKey.get(fallbackKey(t, tallyAmounts));
         const a = list && list.find(x => !usedApp.has(x.id));
         if (a) {
             usedApp.add(a.id);
@@ -403,14 +450,14 @@ export function compareAccountVouchers(tallyTxns, appTxns, ledgerName) {
     const counts = { match: 0, matchOtherId: 0, changed: 0, missing: 0, extra: 0 };
     rows.forEach(r => { counts[r.status]++; });
 
-    const totals = (list) => list.reduce((acc, t) => {
-        const x = ledgerAmounts(t, ledgerName);
+    const totals = (list, amounts) => list.reduce((acc, t) => {
+        const x = amounts(t);
         acc.debit = round2(acc.debit + x.debit);
         acc.credit = round2(acc.credit + x.credit);
         return acc;
     }, { debit: 0, credit: 0 });
 
-    return { rows, counts, tallyTotals: totals(tallyActive), appTotals: totals(appTxns) };
+    return { rows, counts, tallyTotals: totals(tallyActive, tallyAmounts), appTotals: totals(appTxns, appAmounts) };
 }
 
 // ─────────────────────────────────────────────────────────

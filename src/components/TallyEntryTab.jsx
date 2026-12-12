@@ -265,7 +265,7 @@ export default function TallyEntryTab() {
     }, [connectionStatus, selectedCompany, tallyUrl, masters.length]);
 
     // ── Categorized Ledgers for Smart Suggestions ──
-    const { bankCashLedgers, partyLedgers, salesLedgers, purchaseLedgers } = useMemo(() => {
+    const { bankCashLedgers, partyLedgers, debtorLedgers, creditorLedgers, salesLedgers, purchaseLedgers } = useMemo(() => {
         const bankCash = [];
         const party = [];
         const debtors = [];

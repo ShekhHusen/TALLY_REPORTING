@@ -13,6 +13,13 @@ export default function ImportCenter({ setUpdateTrigger, currentUser }) {
     const [loadingTransactions, setLoadingTransactions] = useState(false);
     const [clearing, setClearing] = useState(false);
     const [showPushModal, setShowPushModal] = useState(false);
+    // Tally mirror sync is on → books come only from Tally (entries typed here would never match it)
+    const [mirrorActive, setMirrorActive] = useState(false);
+    useEffect(() => {
+        getDoc(doc(db, 'system', 'metadata'))
+            .then(snap => setMirrorActive(Boolean(snap.exists() && snap.data().tallyMirrorAt)))
+            .catch(() => {});
+    }, []);
     
     const [selectedFYId, setSelectedFYId] = useState('');
     const [fyOptions, setFyOptions] = useState([]);
@@ -678,7 +685,9 @@ export default function ImportCenter({ setUpdateTrigger, currentUser }) {
                 <button 
                     type="button"
                     onClick={() => setShowPushModal(true)}
-                    className="w-full sm:w-auto bg-indigo-600 hover:bg-indigo-700 text-white px-5 py-2.5 sm:py-2 rounded-xl shadow-sm font-bold transition-colors flex justify-center items-center gap-2 text-sm"
+                    disabled={mirrorActive}
+                    title={mirrorActive ? 'Tally Mirror Sync is on — add new entries from the Tally Entry tab (they go into Tally and come back here through sync).' : undefined}
+                    className="w-full sm:w-auto bg-indigo-600 hover:bg-indigo-700 text-white px-5 py-2.5 sm:py-2 rounded-xl shadow-sm font-bold transition-colors flex justify-center items-center gap-2 text-sm disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                     <PlusCircle size={18} />
                     Push Transaction

@@ -17,7 +17,9 @@ import FYBalanceComparisonModal from './FYBalanceComparisonModal';
 import AccountStatementModal from './AccountStatementModal';
 import { isRestrictedAccountUser } from './UserManagementTab';
 import { DEFAULT_DATE_PRESET, getPresetRange, getPresetLabel, formatShortDate, isMobileViewport, sliceStatementByRange, makeRangeOpeningRow, getVoucherTypes, filterByVoucherType, sumStatementTotals } from '../utils/datePresets';
-import { DatePresetTabs, DateRangeStrip, StatementOptionsSheet, OptionsButton, VoucherTypeSelect } from './StatementControls';
+import { accountMatcher, amountsForAccount } from '../utils/accountRefs';
+import { showCurrentNames, searchNamesFor } from '../utils/accountNames';
+import { DatePresetSelect, DateRangeStrip, StatementOptionsSheet, OptionsButton, VoucherTypeSelect } from './StatementControls';
 import { Pencil, ClipboardList, Filter, ChevronDown, ChevronUp, Eye, EyeOff, Check, CheckCircle2, MoreVertical, X, FileText, Trash2, Scale, Calculator } from 'lucide-react';
 import { deleteTransactionRecord } from '../utils/transactionOperations';
 
@@ -332,7 +334,9 @@ export default function AccountsTab({ updateTrigger, setUpdateTrigger, allowedAc
 
         if (searchTerm) {
             const lowerTerm = searchTerm.toLowerCase().trim();
-            result = result.filter(a => a.name.toLowerCase().includes(lowerTerm));
+            // an earlier name (before a Tally rename) still finds the account
+            result = result.filter(a => a.name.toLowerCase().includes(lowerTerm)
+                || (a.previousNames || []).some(p => (p || '').toLowerCase().includes(lowerTerm)));
         }
         
         if (selectedGroup) {
@@ -522,7 +526,8 @@ export default function AccountsTab({ updateTrigger, setUpdateTrigger, allowedAc
             const fyFiltered = txns.filter(t => t.date >= start && t.date <= end);
             fyFiltered.sort((a, b) => new Date(a.date) - new Date(b.date));
 
-            setAccountTxns(fyFiltered);
+            // Show today's account names (a ledger renamed in Tally keeps old names in saved vouchers)
+            setAccountTxns(await showCurrentNames(fyFiltered));
             setHasMoreTxns(false);
 
         } catch (err) {
@@ -541,28 +546,12 @@ export default function AccountsTab({ updateTrigger, setUpdateTrigger, allowedAc
         const obType = fyData?.openingBalanceType || '';
         let runningVal = obType === 'Cr' ? -ob : ob;
 
-        const accNameLower = (selectedAccount?.name || '').trim().toLowerCase();
+        // Entries are matched by account id first, then by name (older data)
+        const matcher = accountMatcher(selectedAccount);
         const sorted = [...accountTxns].sort((a, b) => new Date(a.date) - new Date(b.date));
 
         return sorted.map(t => {
-            let debAmt = 0;
-            let credAmt = 0;
-
-            if (t.allDebitEntries && t.allDebitEntries.length > 0) {
-                debAmt = t.allDebitEntries
-                    .filter(e => e.name && e.name.trim().toLowerCase() === accNameLower)
-                    .reduce((sum, e) => sum + parseFloat(e.amount || 0), 0);
-            } else if (t.debitAccount && t.debitAccount.trim().toLowerCase() === accNameLower) {
-                debAmt = parseFloat(t.debitAmount || 0);
-            }
-
-            if (t.allCreditEntries && t.allCreditEntries.length > 0) {
-                credAmt = t.allCreditEntries
-                    .filter(e => e.name && e.name.trim().toLowerCase() === accNameLower)
-                    .reduce((sum, e) => sum + parseFloat(e.amount || 0), 0);
-            } else if (t.creditAccount && t.creditAccount.trim().toLowerCase() === accNameLower) {
-                credAmt = parseFloat(t.creditAmount || 0);
-            }
+            const { debit: debAmt, credit: credAmt } = amountsForAccount(t, matcher);
 
             runningVal = runningVal + debAmt - credAmt;
 
@@ -834,7 +823,7 @@ export default function AccountsTab({ updateTrigger, setUpdateTrigger, allowedAc
                 const lowerName = (target.name || '').trim().toLowerCase();
                 const q = query(
                     collection(db, 'transactions'),
-                    where('involvedAccountsLower', 'array-contains', lowerName)
+                    where('involvedAccountsLower', 'array-contains-any', await searchNamesFor(target.name || lowerName))
                 );
                 const snap = await getDocs(q);
                 snap.forEach(d => allTxns.push({ id: d.id, ...d.data() }));
@@ -891,7 +880,7 @@ export default function AccountsTab({ updateTrigger, setUpdateTrigger, allowedAc
                                 </select>
 
                                 {/* Date range presets (desktop/tablet; mobile uses the Options sheet) */}
-                                <DatePresetTabs value={datePreset} onChange={setDatePreset} className="hidden md:flex" />
+                                <DatePresetSelect value={datePreset} onChange={setDatePreset} className="hidden md:block" />
                                 <VoucherTypeSelect voucherTypes={statementVoucherTypes} value={voucherType} onChange={setVoucherType} className="hidden md:block" />
                             </div>
                             

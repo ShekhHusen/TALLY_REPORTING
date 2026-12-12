@@ -163,6 +163,12 @@ export function buildVoucherRecord(v) {
 /** Fields that matter for the books; used to skip re-writing unchanged vouchers. */
 export function voucherSignature(t) {
     const entries = (list) => (list || []).map(e => `${(e.name || '').toLowerCase().trim()}:${round2(parseFloat(e.amount || 0))}`).sort().join(',');
+    // Field by field, not JSON.stringify: Firestore returns map keys in its own order,
+    // so a saved copy would never stringify the same as a fresh Tally record.
+    const str = (v) => String(v ?? '').trim();
+    const inventory = (list) => (list || [])
+        .map(i => `${str(i.itemName).toLowerCase()}|${str(i.qty)}|${str(i.rate)}|${round2(parseFloat(i.amount || 0))}`)
+        .sort().join(',');
     return [
         t.date || '',
         t.type || '',
@@ -170,6 +176,6 @@ export function voucherSignature(t) {
         t.narration || '',
         entries(t.allDebitEntries),
         entries(t.allCreditEntries),
-        JSON.stringify(t.inventory || []),
+        inventory(t.inventory),
     ].join('§');
 }

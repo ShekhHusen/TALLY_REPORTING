@@ -19,5 +19,5 @@ export const APP_DIR = IS_SEA
 
 export const APP_NAME = 'JBT Tally Connector';
 export const EXE_NAME = 'JBTTallyConnector.exe';
-export const CONNECTOR_VERSION = '1.0.0';
+export const CONNECTOR_VERSION = '1.0.1';
 export const INSTALL_DIR = path.join(process.env.LOCALAPPDATA || path.join(process.env.USERPROFILE || 'C:\\', 'AppData', 'Local'), 'JBTTallyConnector');

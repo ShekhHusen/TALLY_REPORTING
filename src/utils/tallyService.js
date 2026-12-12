@@ -61,7 +61,13 @@ async function sendRawRequest(xmlPayload, tallyUrl = DEFAULT_TALLY_URL) {
             throw err;
         }
         if (!response.ok) {
-            throw new Error(`Tally HTTP Error: ${response.status} ${response.statusText}`);
+            // The proxy sends { error, detail } — show it, it says what actually went wrong
+            const body = await response.text().catch(() => '');
+            let detail = '';
+            try { const j = JSON.parse(body); detail = [j.error, j.detail].filter(Boolean).join(': '); } catch { detail = body.slice(0, 120); }
+            const err = new Error(`Tally HTTP Error: ${response.status}${detail ? ` (${detail})` : ''}`);
+            err.status = response.status;
+            throw err;
         }
 
         return await response.text();
@@ -129,7 +135,7 @@ export function buildLedgerExportXML(companyName, { fromDate, toDate } = {}) {
                 <TDLMESSAGE>
                     <COLLECTION NAME="CustomLedgerList" ISINITIALIZE="Yes">
                         <TYPE>Ledger</TYPE>
-                        <FETCH>NAME, PARENT, OPENINGBALANCE, CLOSINGBALANCE, ADDRESS.LIST, LEDGERPHONE, LEDGERMOBILE, GUID</FETCH>
+                        <FETCH>NAME, PARENT, OPENINGBALANCE, CLOSINGBALANCE, ADDRESS.LIST, LEDMAILINGDETAILS.LIST, LEDGERPHONE, LEDGERMOBILE, GUID</FETCH>
                     </COLLECTION>
                 </TDLMESSAGE>
             </TDL>
@@ -201,6 +207,9 @@ export function buildVoucherExportXML(companyName, fromDate, toDate) {
  * Build XML to export only the vouchers of one ledger (Tally's "Ledger Vouchers")
  * for a date range. Same FETCH list as buildVoucherExportXML so the same parser works.
  */
+// The ledger name goes in as the LedgerName variable, never as formula text: CHILDOF is
+// evaluated, so a name like "2 WHEELER BATTERY A/C" was a "Bad formula" that made Tally
+// show an error and close.
 export function buildLedgerVoucherExportXML(companyName, ledgerName, fromDate, toDate) {
     return `<ENVELOPE>
     <HEADER>
@@ -216,14 +225,49 @@ export function buildLedgerVoucherExportXML(companyName, ledgerName, fromDate, t
                 ${fromDate ? `<SVFROMDATE TYPE="Date">${fromDate}</SVFROMDATE>` : ''}
                 ${toDate ? `<SVTODATE TYPE="Date">${toDate}</SVTODATE>` : ''}
                 <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
+                <LEDGERNAME>${escapeXml(ledgerName)}</LEDGERNAME>
             </STATICVARIABLES>
             <TDL>
                 <TDLMESSAGE>
                     <COLLECTION NAME="LedgerVoucherList" ISINITIALIZE="Yes">
                         <TYPE>Vouchers : Ledger</TYPE>
-                        <CHILDOF>${escapeXml(ledgerName)}</CHILDOF>
+                        <CHILDOF>##LedgerName</CHILDOF>
                         <CHILDORDER>$$Date:$$Value</CHILDORDER>
                         <FETCH>DATE, VOUCHERTYPENAME, VOUCHERNUMBER, REFERENCE, PARTYLEDGERNAME, AMOUNT, NARRATION, ENTEREDBY, GUID, REMOTEID, ALTERID, MASTERID, ISCANCELLED, ISOPTIONAL, ALLLEDGERENTRIES.LIST, LEDGERENTRIES.LIST, ALLINVENTORYENTRIES.LIST</FETCH>
+                    </COLLECTION>
+                </TDLMESSAGE>
+            </TDL>
+        </DESC>
+    </BODY>
+</ENVELOPE>`;
+}
+
+/**
+ * Build XML for a list of vouchers asking only for GUID, AlterID, date and cancelled /
+ * optional flags — used by the mirror sync to find what changed. (Tally still adds its
+ * default voucher header fields, ~1.5 KB per voucher, but no ledger / inventory lines.)
+ */
+export function buildVoucherFingerprintXML(companyName, fromDate, toDate) {
+    return `<ENVELOPE>
+    <HEADER>
+        <VERSION>1</VERSION>
+        <TALLYREQUEST>Export</TALLYREQUEST>
+        <TYPE>Collection</TYPE>
+        <ID>VoucherFingerprintList</ID>
+    </HEADER>
+    <BODY>
+        <DESC>
+            <STATICVARIABLES>
+                ${companyName ? `<SVCURRENTCOMPANY>${escapeXml(companyName)}</SVCURRENTCOMPANY>` : ''}
+                ${fromDate ? `<SVFROMDATE TYPE="Date">${fromDate}</SVFROMDATE>` : ''}
+                ${toDate ? `<SVTODATE TYPE="Date">${toDate}</SVTODATE>` : ''}
+                <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
+            </STATICVARIABLES>
+            <TDL>
+                <TDLMESSAGE>
+                    <COLLECTION NAME="VoucherFingerprintList" ISINITIALIZE="Yes">
+                        <TYPE>Voucher</TYPE>
+                        <FETCH>DATE, GUID, ALTERID, ISCANCELLED, ISOPTIONAL</FETCH>
                     </COLLECTION>
                 </TDLMESSAGE>
             </TDL>
@@ -450,9 +494,13 @@ function assertTallyResponse(responseText) {
  * @param {string} isoDate YYYY-MM-DD
  * @returns {Promise<Array>} same shape as fetchLedgerMasters
  */
-export async function fetchLedgerBalancesAsOn(companyName, isoDate, tallyUrl = DEFAULT_TALLY_URL) {
+export async function fetchLedgerBalancesAsOn(companyName, isoDate, tallyUrl = DEFAULT_TALLY_URL, { fromIso } = {}) {
+    // Balance-sheet ledgers: CLOSINGBALANCE is cumulative up to toDate whatever the from date.
+    // Income/expense ledgers: only the movement from fromDate — so for an FY closing pass
+    // fromIso = FY start (with from = to they'd show just that one day).
     const toDate = toTallyDate(isoDate);
-    const responseText = await sendRawRequest(buildLedgerExportXML(companyName, { fromDate: toDate, toDate }), tallyUrl);
+    const fromDate = fromIso ? toTallyDate(fromIso) : toDate;
+    const responseText = await sendRawRequest(buildLedgerExportXML(companyName, { fromDate, toDate }), tallyUrl);
     assertTallyResponse(responseText);
     return parseLedgersFromXML(responseText);
 }
@@ -462,12 +510,53 @@ export async function fetchLedgerBalancesAsOn(companyName, isoDate, tallyUrl = D
  * Note: returns whatever Tally gives for the "Vouchers : Ledger" collection — callers
  * should check the result (see tallyCompare.fetchTallyAccountVouchers).
  */
-export async function fetchLedgerVouchers(companyName, ledgerName, fromIso, toIso, tallyUrl = DEFAULT_TALLY_URL) {
-    const xml = buildLedgerVoucherExportXML(companyName, ledgerName, toTallyDate(fromIso), toTallyDate(toIso));
-    const responseText = await sendRawRequest(xml, tallyUrl);
-    if (!responseText || responseText.trim().length === 0) return [];
-    if (responseText.includes('<LINEERROR>')) assertTallyResponse(responseText);
-    return parseVouchersFromXML(responseText);
+export async function fetchLedgerVouchers(companyName, ledgerName, fromIso, toIso, tallyUrl = DEFAULT_TALLY_URL, { onProgress } = {}) {
+    return fetchInDateWindows(fromIso, toIso, async (from, to) => {
+        const xml = buildLedgerVoucherExportXML(companyName, ledgerName, toTallyDate(from), toTallyDate(to));
+        const responseText = await sendRawRequest(xml, tallyUrl);
+        if (!responseText || responseText.trim().length === 0) return [];
+        if (responseText.includes('<LINEERROR>')) assertTallyResponse(responseText);
+        return parseVouchersFromXML(responseText);
+    }, onProgress);
+}
+
+// ─────────────────────────────────────────────────────────
+// Large exports in date windows
+// ─────────────────────────────────────────────────────────
+
+const DAY_MS = 86400000;
+const isoToUtc = (iso) => Date.parse(`${String(iso).slice(0, 10)}T00:00:00Z`);
+const utcToIso = (ms) => new Date(ms).toISOString().slice(0, 10);
+
+/** Tally drops the connection on very large responses (seen at ~5 MB) → proxy 500 "terminated". */
+const isTooBigError = (e) => [500, 503, 504, 524].includes(e?.status) || /terminated|timed out|timeout/i.test(e?.message || '');
+
+/**
+ * Run fetchRange(fromIso, toIso) over the period in windows (31 days to start). When Tally
+ * fails on a window it is halved and retried, and the smaller size is kept for the rest,
+ * so a busy ledger costs one or two failed tries instead of failing the whole export.
+ * @returns {Promise<Array>} all records, in date order
+ */
+export async function fetchInDateWindows(fromIso, toIso, fetchRange, onProgress, { startDays = 31 } = {}) {
+    const start = isoToUtc(fromIso);
+    const end = isoToUtc(toIso);
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return fetchRange(fromIso, toIso);
+
+    const out = [];
+    let days = startDays;
+    let at = start;
+    while (at <= end) {
+        const winEnd = Math.min(at + (days - 1) * DAY_MS, end);
+        try {
+            onProgress?.(`Tally: ${utcToIso(at)} → ${utcToIso(winEnd)}...`);
+            out.push(...await fetchRange(utcToIso(at), utcToIso(winEnd)));
+            at = winEnd + DAY_MS;
+        } catch (e) {
+            if (!isTooBigError(e) || days <= 1) throw e;
+            days = Math.max(1, Math.floor(days / 2));
+        }
+    }
+    return out;
 }
 
 /**
@@ -496,7 +585,16 @@ export async function fetchStockItems(companyName, tallyUrl = DEFAULT_TALLY_URL)
  * @param {string} toDate - YYYYMMDD format
  * Returns parsed array of transaction objects for the UI.
  */
-export async function fetchVouchers(companyName, fromDate, toDate, tallyUrl = DEFAULT_TALLY_URL) {
+export async function fetchVouchers(companyName, fromDate, toDate, tallyUrl = DEFAULT_TALLY_URL, { onProgress } = {}) {
+    // Big periods in windows — a whole year in one response is too much for Tally
+    if (fromDate && toDate) {
+        return fetchInDateWindows(fromTallyDate(fromDate), fromTallyDate(toDate),
+            (from, to) => fetchVoucherRange(companyName, toTallyDate(from), toTallyDate(to), tallyUrl), onProgress);
+    }
+    return fetchVoucherRange(companyName, fromDate, toDate, tallyUrl);
+}
+
+async function fetchVoucherRange(companyName, fromDate, toDate, tallyUrl) {
     const xml = buildVoucherExportXML(companyName, fromDate, toDate);
     const responseText = await sendRawRequest(xml, tallyUrl);
 
@@ -510,6 +608,41 @@ export async function fetchVouchers(companyName, fromDate, toDate, tallyUrl = DE
     }
 
     return parseVouchersFromXML(responseText);
+}
+
+/**
+ * GUID → { alterId, date, excluded } for every voucher in the period. The id is the same
+ * one parseVouchersFromXML uses (REMOTEID attribute, else GUID).
+ * @param {string} fromIso YYYY-MM-DD
+ * @param {string} toIso YYYY-MM-DD
+ * @returns {Promise<Map<string, {alterId:number, date:string, excluded:boolean}>>}
+ */
+export async function fetchVoucherFingerprints(companyName, fromIso, toIso, tallyUrl = DEFAULT_TALLY_URL, { onProgress } = {}) {
+    const out = new Map();
+    await fetchInDateWindows(fromIso, toIso, async (from, to) => {
+        const text = await sendRawRequest(buildVoucherFingerprintXML(companyName, toTallyDate(from), toTallyDate(to)), tallyUrl);
+        if (!text || text.trim().length === 0) return [];
+        if (text.includes('<LINEERROR>')) assertTallyResponse(text);
+        const field = (xml, tag) => {
+            const m = xml.match(new RegExp(`<${tag}\\b[^>]*>([^<]*)</${tag}>`, 'i'));
+            return m ? decodeXmlEntities(m[1].trim()) : '';
+        };
+        const re = /<VOUCHER\b([^>]*)>([\s\S]*?)<\/VOUCHER>/gi;
+        let m;
+        while ((m = re.exec(text)) !== null) {
+            const remoteId = (m[1].match(/REMOTEID="([^"]+)"/i) || [])[1] || '';
+            const guid = (decodeXmlEntities(remoteId) || field(m[2], 'GUID')).trim();
+            if (!guid) continue;
+            const rawDate = field(m[2], 'DATE');
+            out.set(guid, {
+                alterId: parseInt(field(m[2], 'ALTERID'), 10) || 0,
+                date: /^\d{8}$/.test(rawDate) ? fromTallyDate(rawDate) : rawDate.slice(0, 10),
+                excluded: /^yes$/i.test(field(m[2], 'ISCANCELLED')) || /^yes$/i.test(field(m[2], 'ISOPTIONAL')),
+            });
+        }
+        return [];
+    }, onProgress, { startDays: 31 }); // Tally still sends ~1.5 KB per voucher; a month is ~2 MB
+    return out;
 }
 
 /**
@@ -601,12 +734,18 @@ function parseLedgersFromXML(xmlText) {
         const phoneM = body.match(/<LEDGERPHONE[^>]*>([^<]+)<\/LEDGERPHONE>/i);
         const mobileM = body.match(/<LEDGERMOBILE[^>]*>([^<]+)<\/LEDGERMOBILE>/i);
 
-        // Address parts
+        // Address parts. TallyPrime keeps dated mailing details (the last one is current);
+        // older releases only have the ledger's own ADDRESS.LIST.
+        const mailing = body.match(/<LEDMAILINGDETAILS\.LIST\b[^>]*>[\s\S]*?<\/LEDMAILINGDETAILS\.LIST>/gi) || [];
+        const withAddress = mailing.filter(b => /<ADDRESS[^>]*>[^<]+<\/ADDRESS>/i.test(b));
+        const addrSource = withAddress.length > 0
+            ? withAddress[withAddress.length - 1]
+            : body.replace(/<LEDMAILINGDETAILS\.LIST\b[\s\S]*?<\/LEDMAILINGDETAILS\.LIST>/gi, '');
         const addrRegex = /<ADDRESS[^>]*>([^<]+)<\/ADDRESS>/gi;
         const addrs = [];
         let aM;
-        while ((aM = addrRegex.exec(body)) !== null) {
-            const part = decodeXmlEntities(aM[1]);
+        while ((aM = addrRegex.exec(addrSource)) !== null) {
+            const part = decodeXmlEntities(aM[1]).trim();
             if (part) addrs.push(part);
         }
 

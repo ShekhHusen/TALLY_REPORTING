@@ -36,6 +36,7 @@ export function processMaster(json) {
 
             return {
                 id: m.guid || crypto.randomUUID(),
+                ...(m.guid ? { tallyGuids: [m.guid] } : {}),
                 name,
                 group,
                 openingBalance: obAmount,

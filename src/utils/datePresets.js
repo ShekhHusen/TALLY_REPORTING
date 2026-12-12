@@ -1,6 +1,6 @@
 /**
  * Date range presets for account statements (Today / Yesterday / This Week /
- * This Month / All). Dates are local 'YYYY-MM-DD' strings, the same format
+ * Last 1 Month / This Month / Previous Month / All). Dates are local 'YYYY-MM-DD' strings, the same format
  * transactions store in `date`.
  */
 
@@ -8,11 +8,13 @@ export const DATE_PRESETS = [
     { id: 'today', label: 'Today' },
     { id: 'yesterday', label: 'Yesterday' },
     { id: 'thisWeek', label: 'This Week' },
+    { id: 'last1Month', label: 'Last 1 Month' },
     { id: 'thisMonth', label: 'This Month' },
+    { id: 'prevMonth', label: 'Previous Month' },
     { id: 'all', label: 'All' },
 ];
 
-export const DEFAULT_DATE_PRESET = 'thisWeek';
+export const DEFAULT_DATE_PRESET = 'last1Month';
 
 export const toISODate = (d) =>
     `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
@@ -36,6 +38,17 @@ export function getPresetRange(preset, now = new Date()) {
             return {
                 start: toISODate(new Date(today.getFullYear(), today.getMonth(), 1)),
                 end: toISODate(new Date(today.getFullYear(), today.getMonth() + 1, 0)),
+            };
+        case 'last1Month': {
+            // Same day last month → today (31 Mar → 28/29 Feb, not 3 Mar)
+            const lastDayPrev = new Date(today.getFullYear(), today.getMonth(), 0).getDate();
+            const start = new Date(today.getFullYear(), today.getMonth() - 1, Math.min(today.getDate(), lastDayPrev));
+            return { start: toISODate(start), end: toISODate(today) };
+        }
+        case 'prevMonth':
+            return {
+                start: toISODate(new Date(today.getFullYear(), today.getMonth() - 1, 1)),
+                end: toISODate(new Date(today.getFullYear(), today.getMonth(), 0)),
             };
         default:
             return null;

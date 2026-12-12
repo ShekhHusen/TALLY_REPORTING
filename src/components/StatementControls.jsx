@@ -2,25 +2,19 @@ import React, { useEffect } from 'react';
 import { X, Calendar, FileText, Download, SlidersHorizontal } from 'lucide-react';
 import { DATE_PRESETS, getPresetRange, getPresetLabel, formatRangeLabel } from '../utils/datePresets';
 
-/** Segmented Today / Yesterday / This Week / This Month / All control (desktop & tablet). */
-export function DatePresetTabs({ value, onChange, className = '' }) {
+/** Date range dropdown (desktop & tablet), styled like the voucher type dropdown. */
+export function DatePresetSelect({ value, onChange, className = '' }) {
+    const range = getPresetRange(value);
     return (
-        <div className={`items-center bg-slate-100 p-0.5 rounded-lg border border-slate-200/80 shrink-0 ${className}`} role="group" aria-label="Date range">
-            {DATE_PRESETS.map(p => (
-                <button
-                    key={p.id}
-                    type="button"
-                    onClick={() => onChange(p.id)}
-                    aria-pressed={value === p.id}
-                    title={p.id === 'all' ? 'All transactions of the selected FY' : formatRangeLabel(getPresetRange(p.id))}
-                    className={`px-2.5 py-1.5 rounded-md text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
-                        value === p.id ? 'bg-white text-indigo-700 shadow-xs' : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                >
-                    {p.label}
-                </button>
-            ))}
-        </div>
+        <select
+            value={value}
+            onChange={(e) => onChange(e.target.value)}
+            aria-label="Date range"
+            title={range ? formatRangeLabel(range) : 'All transactions of the selected FY'}
+            className={`px-2.5 py-1.5 bg-slate-100 border border-slate-200/80 rounded-lg text-xs font-bold text-slate-700 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 cursor-pointer shrink-0 ${className}`}
+        >
+            {DATE_PRESETS.map(p => <option key={p.id} value={p.id}>{p.label}</option>)}
+        </select>
     );
 }
 

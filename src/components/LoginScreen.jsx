@@ -49,8 +49,9 @@ export default function LoginScreen({ onLoginSuccess }) {
                     name: user.displayName || user.email.split('@')[0],
                     role: isAdmin ? 'admin' : 'user',
                     status: isAdmin ? 'active' : 'pending',
-                    customUsername: isAdmin ? 'admin' : '',
-                    customPassword: isAdmin ? 'admin' : '',
+                    // No default password — set one in User Management if a username login is wanted
+                    customUsername: '',
+                    customPassword: '',
                     allowedTabs: ['accounts', 'transactions', 'import'],
                     allowedAccount: null
                 };
@@ -87,27 +88,11 @@ export default function LoginScreen({ onLoginSuccess }) {
         setPendingMsg('');
         
         try {
-            if (username === 'admin' && password === 'admin') {
-                // If it's the default admin login
-                const adminQuery = query(collection(db, 'users'), where('email', '==', 'husnailalam06@gmail.com'));
-                const adminSnap = await getDocs(adminQuery);
-                if (adminSnap.empty) {
-                    const uid = 'admin_uid_' + Date.now();
-                    const newAdmin = {
-                        uid,
-                        email: 'husnailalam06@gmail.com',
-                        name: 'Admin',
-                        role: 'admin',
-                        status: 'active',
-                        customUsername: 'admin',
-                        customPassword: 'admin',
-                        allowedTabs: ['accounts', 'transactions', 'import'],
-                        allowedAccount: null
-                    };
-                    await setDoc(doc(db, 'users', uid), newAdmin);
-                    onLoginSuccess(newAdmin);
-                    return;
-                }
+            // No built-in admin/admin: on an empty database it let anyone become admin.
+            // The first admin signs in with Google; credentials are set in User Management.
+            if (!username.trim() || !password) {
+                setError('Enter your username and password.');
+                return;
             }
 
             const usersRef = collection(db, 'users');

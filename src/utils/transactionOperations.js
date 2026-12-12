@@ -1,6 +1,11 @@
 import { db } from '../firebase';
 import { doc, getDoc, setDoc, deleteDoc, collection, getDocs } from 'firebase/firestore';
+import { isManualTxn } from './mirrorDiff';
+import { withAccountIds, groupEntriesByAccount, idsByNameFromDocs, docsOf } from './accountRefs';
 import { fetchFiscalYears, getCurrentFYObject } from './fiscalYear';
+
+// Vouchers that came from Tally are mirrored: an edit here would be undone by the next sync.
+const TALLY_OWNED_MSG = 'This voucher came from Tally. Edit or cancel it in Tally — the next Tally sync will update it here automatically.';
 
 export async function deleteTransactionRecord(t, skipConfirmAndAlert = false) {
     if (!t || !t.id) {
@@ -8,6 +13,11 @@ export async function deleteTransactionRecord(t, skipConfirmAndAlert = false) {
         return false;
     }
     
+    if (!skipConfirmAndAlert && !isManualTxn(t)) {
+        alert(TALLY_OWNED_MSG);
+        return false;
+    }
+
     if (!skipConfirmAndAlert) {
         const confirmMsg = `Are you sure you want to delete transaction ${t.voucherNo ? `(No: ${t.voucherNo})` : ''} dated ${t.date}?\n\nThis will permanently delete the transaction and automatically recalculate the account balances.`;
         if (!window.confirm(confirmMsg)) {
@@ -28,43 +38,22 @@ export async function deleteTransactionRecord(t, skipConfirmAndAlert = false) {
             ? t.allCreditEntries 
             : (t.creditAccount ? [{ name: t.creditAccount, amount: parseFloat(t.creditAmount || 0) }] : []);
 
-        const affectedAccountsMap = new Map(); // key: lowerName -> { name, debit, credit }
-
-        debitEntries.forEach(e => {
-            if (!e.name) return;
-            const k = e.name.trim().toLowerCase();
-            const curr = affectedAccountsMap.get(k) || { name: e.name, debit: 0, credit: 0 };
-            curr.debit += parseFloat(e.amount || 0);
-            affectedAccountsMap.set(k, curr);
-        });
-
-        creditEntries.forEach(e => {
-            if (!e.name) return;
-            const k = e.name.trim().toLowerCase();
-            const curr = affectedAccountsMap.get(k) || { name: e.name, debit: 0, credit: 0 };
-            curr.credit += parseFloat(e.amount || 0);
-            affectedAccountsMap.set(k, curr);
-        });
-
         // 3. Find Fiscal Year for transaction date
         const allFys = await fetchFiscalYears();
         let targetFY = allFys.find(fy => t.date >= fy.startDate && t.date <= fy.endDate);
         if (!targetFY) targetFY = getCurrentFYObject(allFys);
 
-        if (targetFY && affectedAccountsMap.size > 0) {
+        if (targetFY && (debitEntries.length > 0 || creditEntries.length > 0)) {
             // Fetch accounts to get all doc IDs case-insensitively
             const snap = await getDocs(collection(db, 'accounts'));
-            const accDocsMap = new Map();
-            snap.forEach(d => {
-                const name = d.data()?.name ? d.data().name.trim().toLowerCase() : '';
-                if (name) {
-                    if (!accDocsMap.has(name)) accDocsMap.set(name, [d.id]);
-                    else accDocsMap.get(name).push(d.id);
-                }
-            });
+            // current names, plus names from before a Tally rename (older vouchers keep them)
+            const accDocsMap = idsByNameFromDocs(docsOf(snap));
 
-            for (const [key, totals] of affectedAccountsMap.entries()) {
-                const docIds = accDocsMap.get(key) || [];
+            // Per account: by the entry's accountId, else by name (older data)
+            const affectedAccountsMap = groupEntriesByAccount(debitEntries, creditEntries, accDocsMap);
+
+            for (const totals of affectedAccountsMap.values()) {
+                const docIds = totals.docIds;
                 if (docIds.length > 0) {
                     let fyData = {};
                     for (const docId of docIds) {
@@ -115,18 +104,16 @@ export async function updateTransactionRecord(oldTxn, newTxnData, currentUser) {
         alert("Cannot update transaction: missing ID.");
         return false;
     }
+    if (!isManualTxn(oldTxn)) {
+        alert(TALLY_OWNED_MSG);
+        return false;
+    }
 
     try {
         // 1. Fetch accounts to build map: lowerName -> [docIds...]
         const snap = await getDocs(collection(db, 'accounts'));
-        const accDocsMap = new Map();
-        snap.forEach(d => {
-            const name = d.data()?.name ? d.data().name.trim().toLowerCase() : '';
-            if (name) {
-                if (!accDocsMap.has(name)) accDocsMap.set(name, [d.id]);
-                else accDocsMap.get(name).push(d.id);
-            }
-        });
+        // current names, plus names from before a Tally rename (older vouchers keep them)
+        const accDocsMap = idsByNameFromDocs(docsOf(snap));
 
         // 2. Identify OLD affected accounts and amounts
         const oldDebitEntries = oldTxn.allDebitEntries && oldTxn.allDebitEntries.length > 0 
@@ -137,46 +124,24 @@ export async function updateTransactionRecord(oldTxn, newTxnData, currentUser) {
             ? oldTxn.allCreditEntries 
             : (oldTxn.creditAccount ? [{ name: oldTxn.creditAccount, amount: parseFloat(oldTxn.creditAmount || 0) }] : []);
 
-        const oldAffectedMap = new Map();
-        oldDebitEntries.forEach(e => {
-            if (!e.name) return;
-            const k = e.name.trim().toLowerCase();
-            const curr = oldAffectedMap.get(k) || { debit: 0, credit: 0 };
-            curr.debit += parseFloat(e.amount || 0);
-            oldAffectedMap.set(k, curr);
-        });
-        oldCreditEntries.forEach(e => {
-            if (!e.name) return;
-            const k = e.name.trim().toLowerCase();
-            const curr = oldAffectedMap.get(k) || { debit: 0, credit: 0 };
-            curr.credit += parseFloat(e.amount || 0);
-            oldAffectedMap.set(k, curr);
-        });
+        // Saved entries: by their accountId, else by name (older data)
+        const oldAffectedMap = groupEntriesByAccount(oldDebitEntries, oldCreditEntries, accDocsMap);
 
         // 3. Identify NEW affected accounts and amounts
-        const newDebitEntries = newTxnData.allDebitEntries && newTxnData.allDebitEntries.length > 0 
-            ? newTxnData.allDebitEntries 
+        const newDebitEntries = newTxnData.allDebitEntries && newTxnData.allDebitEntries.length > 0
+            ? newTxnData.allDebitEntries
             : (newTxnData.debitAccount ? [{ name: newTxnData.debitAccount, amount: parseFloat(newTxnData.debitAmount || 0) }] : []);
-            
-        const newCreditEntries = newTxnData.allCreditEntries && newTxnData.allCreditEntries.length > 0 
-            ? newTxnData.allCreditEntries 
+
+        const newCreditEntries = newTxnData.allCreditEntries && newTxnData.allCreditEntries.length > 0
+            ? newTxnData.allCreditEntries
             : (newTxnData.creditAccount ? [{ name: newTxnData.creditAccount, amount: parseFloat(newTxnData.creditAmount || 0) }] : []);
 
-        const newAffectedMap = new Map();
-        newDebitEntries.forEach(e => {
-            if (!e.name) return;
-            const k = e.name.trim().toLowerCase();
-            const curr = newAffectedMap.get(k) || { debit: 0, credit: 0 };
-            curr.debit += parseFloat(e.amount || 0);
-            newAffectedMap.set(k, curr);
-        });
-        newCreditEntries.forEach(e => {
-            if (!e.name) return;
-            const k = e.name.trim().toLowerCase();
-            const curr = newAffectedMap.get(k) || { debit: 0, credit: 0 };
-            curr.credit += parseFloat(e.amount || 0);
-            newAffectedMap.set(k, curr);
-        });
+        // Edited entries: id re-resolved from the (possibly changed) name, never a stale one
+        const newAffectedMap = groupEntriesByAccount(
+            withAccountIds(newDebitEntries, accDocsMap),
+            withAccountIds(newCreditEntries, accDocsMap),
+            accDocsMap,
+        );
 
         // 4. Fetch Fiscal Years
         const allFys = await fetchFiscalYears();
@@ -189,7 +154,7 @@ export async function updateTransactionRecord(oldTxn, newTxnData, currentUser) {
         // Helper to adjust an account's FY balances
         const applyDeltaToAccount = async (accountKey, fyObj, deltaDebit, deltaCredit) => {
             if (!fyObj || (deltaDebit === 0 && deltaCredit === 0)) return;
-            const docIds = accDocsMap.get(accountKey) || [];
+            const docIds = (newAffectedMap.get(accountKey) || oldAffectedMap.get(accountKey))?.docIds || [];
             if (docIds.length === 0) return;
 
             let fyData = {};
@@ -277,8 +242,9 @@ export async function updateTransactionRecord(oldTxn, newTxnData, currentUser) {
             creditAmount: parseFloat(newTxnData.creditAmount || 0),
             allDebitAccounts,
             allCreditAccounts,
-            allDebitEntries: newDebitEntries,
-            allCreditEntries: newCreditEntries,
+            // Re-resolved from the names: an entry moved to another account gets that account's id
+            allDebitEntries: withAccountIds(newDebitEntries, accDocsMap),
+            allCreditEntries: withAccountIds(newCreditEntries, accDocsMap),
             involvedAccountsLower,
             involvedAccountIds: Array.from(involvedDocIds),
             narration: newTxnData.narration || '',

@@ -22,10 +22,13 @@
 
 import { db } from '../firebase';
 import {
-    collection, writeBatch, doc, getDocs, query, where, getDoc, setDoc, documentId
+    collection, writeBatch, doc, getDocs, query, where, getDoc, setDoc, documentId, arrayUnion
 } from 'firebase/firestore';
 import { fetchFiscalYears } from './fiscalYear';
 import { voucherSignature } from './voucherRecord';
+import { getCachedMasters } from './tallyService';
+import { withAccountIds, guidsByName, idsByNameFromDocs, docsOf, withCurrentNames } from './accountRefs';
+import { loadAccountNames } from './accountNames';
 
 // ─────────────────────────────────────────────────────────
 // Utilities
@@ -114,7 +117,7 @@ export async function fetchExistingTransactions(ids) {
  * Exact-name queries first (cheap). Only if some names are not found exactly
  * (brand-new account, or different letter case) is the full list read once.
  */
-export async function fetchAccountIdsByName(names) {
+export async function fetchAccountIdsByName(names, { withPrevious = true } = {}) {
     const unique = [...new Set(names.map(n => (n || '').trim()).filter(Boolean))];
     const map = new Map();
     const add = (data, id) => {
@@ -131,10 +134,72 @@ export async function fetchAccountIdsByName(names) {
 
     const missing = unique.filter(n => !map.has(lower(n)));
     if (missing.length > 0) {
-        const snap = await getDocs(collection(db, 'accounts'));
-        snap.forEach(d => add(d.data(), d.id));
+        // Full list: case differences, and names from before a Tally rename
+        const docs = docsOf(await getDocs(collection(db, 'accounts')));
+        const all = idsByNameFromDocs(withPrevious ? docs : docs.map(d => ({ id: d.id, data: { name: d.data.name } })));
+        for (const n of missing) if (all.has(lower(n))) map.set(lower(n), all.get(lower(n)));
     }
     return map;
+}
+
+/**
+ * lowercase name → [docIds] (primary first), Tally GUID first, then name.
+ * An account found by GUID is found even when its ledger was renamed in Tally.
+ * @param {string[]} names
+ * @param {Map<string,string>|null} nameToGuid  lowercase ledger name → Tally GUID
+ * @returns {Promise<{ map: Map<string,string[]>, links: Array<{id, guid}> }>}
+ *   links: accounts found by name whose Tally GUID is not saved on them yet
+ */
+export async function resolveAccountIds(names, nameToGuid = null) {
+    const unique = [...new Set(names.map(n => (n || '').trim()).filter(Boolean))];
+    const guidOf = (n) => nameToGuid?.get(lower(n)) || '';
+    const map = new Map();
+    const links = [];
+
+    const guids = [...new Set(unique.map(guidOf).filter(Boolean))];
+    const byGuid = new Map();
+    await inGroups(chunkArray(guids, IN_LIMIT), 8, async (chunk) => {
+        const snap = await getDocs(query(collection(db, 'accounts'), where('tallyGuids', 'array-contains-any', chunk)));
+        snap.forEach(d => (d.data().tallyGuids || []).forEach(g => {
+            if (!chunk.includes(g)) return;
+            if (!byGuid.has(g)) byGuid.set(g, []);
+            if (!byGuid.get(g).includes(d.id)) byGuid.get(g).push(d.id);
+        }));
+    });
+
+    const rest = [];
+    for (const n of unique) {
+        const ids = byGuid.get(guidOf(n));
+        if (ids?.length) map.set(lower(n), ids);
+        else rest.push(n);
+    }
+    if (rest.length > 0) {
+        // A ledger Tally knows (has a GUID) matches current names only: a new ledger that
+        // reuses a renamed ledger's old name must not land on the renamed account.
+        const withGuid = rest.filter(n => guidOf(n));
+        const byName = new Map([
+            ...(withGuid.length ? await fetchAccountIdsByName(withGuid, { withPrevious: false }) : []),
+            ...(withGuid.length < rest.length ? await fetchAccountIdsByName(rest.filter(n => !guidOf(n))) : []),
+        ]);
+        for (const n of rest) {
+            const ids = byName.get(lower(n));
+            if (!ids) continue;
+            map.set(lower(n), ids);
+            const g = guidOf(n);
+            if (g) links.push({ id: ids[0], guid: g });
+        }
+    }
+    return { map, links };
+}
+
+/** Tally GUIDs of the last ledger list fetched in this browser (Masters / Tally Sync). */
+function cachedLedgerGuids() {
+    try { return guidsByName(getCachedMasters().data || []); } catch { return new Map(); }
+}
+
+/** Group / address / contact of the last ledger list fetched in this browser, by lowercase name. */
+function cachedLedgerInfo() {
+    try { return new Map((getCachedMasters().data || []).map(l => [lower(l.name), l])); } catch { return new Map(); }
 }
 
 // ─────────────────────────────────────────────────────────
@@ -148,12 +213,20 @@ export async function fetchAccountIdsByName(names) {
  *   cancelledTxns: Array<{ txn, old }>, cancelledNotSaved: number, existing: Map
  * }}
  */
-async function classify(transactions, activeFY) {
+async function classify(transactions, activeFY, knownExisting = null) {
     const cancelled = transactions.filter(t => t.isCancelled);
     const active = transactions.filter(t => !t.isCancelled);
     const { valid, skippedCount } = filterTransactionsByFY(active, activeFY);
 
-    const existing = await fetchExistingTransactions([...valid, ...cancelled].map(t => t.id));
+    // knownExisting: the caller already read these docs (mirror first run) — no re-read
+    const existing = knownExisting
+        ? new Map([...valid, ...cancelled].filter(t => knownExisting.has(t.id)).map(t => [t.id, knownExisting.get(t.id)]))
+        : await fetchExistingTransactions([...valid, ...cancelled].map(t => t.id));
+
+    // Saved vouchers keep the account names they were saved with; compare them under the
+    // accounts' current names, so a ledger renamed in Tally does not mark them 'changed'
+    const names = existing.size > 0 ? await loadAccountNames().catch(() => null) : null;
+    const asNow = (t) => (names ? withCurrentNames(t, names.idToName, names.oldToCurrent) : t);
 
     const newTxns = [];
     const changedTxns = [];
@@ -161,7 +234,8 @@ async function classify(transactions, activeFY) {
     valid.forEach(txn => {
         const old = existing.get(txn.id);
         if (!old) newTxns.push(txn);
-        else if (voucherSignature(old) !== voucherSignature(txn)) changedTxns.push({ txn, old });
+        // (an older FY's company may still use the old name — then the saved copy matches as it is)
+        else if (![old, asNow(old)].some(o => voucherSignature(o) === voucherSignature(txn))) changedTxns.push({ txn, old });
         else unchangedCount++;
     });
 
@@ -180,8 +254,14 @@ async function classify(transactions, activeFY) {
 // Step 4: Balance deltas
 // ─────────────────────────────────────────────────────────
 
-function buildDeltas({ newTxns, changedTxns, cancelledTxns }, activeFY, fiscalYears) {
-    const deltas = new Map(); // `${fyId}§${lowerName}` -> { fy, name, debit, credit }
+/**
+ * @param {(entry) => string[]} targetsOf  account doc ids an entry's amount goes to.
+ *   Grouping by these ids (not by name) keeps a new entry (found by name) and an old saved
+ *   entry (found by its accountId) of the same account in ONE delta — two deltas for the
+ *   same FY doc would overwrite each other.
+ */
+function buildDeltas({ newTxns, changedTxns, cancelledTxns }, activeFY, fiscalYears, targetsOf) {
+    const deltas = new Map(); // `${fyId}§${docIds}` -> { fy, name, targets, debit, credit }
     let unplaced = 0;
 
     const fyForDate = (date) => {
@@ -195,9 +275,10 @@ function buildDeltas({ newTxns, changedTxns, cancelledTxns }, activeFY, fiscalYe
         const { debit, credit } = entriesOf(t);
         const add = (e, side) => {
             const key = lower(e.name);
-            if (!key || key === '-') return;
-            const k = `${fy.id}§${key}`;
-            if (!deltas.has(k)) deltas.set(k, { fy, name: e.name.trim(), debit: 0, credit: 0 });
+            if ((!key || key === '-') && !e.accountId) return;
+            const targets = [...new Set(targetsOf(e))].sort();
+            const k = `${fy.id}§${targets.length ? targets.join(',') : `name:${key}`}`;
+            if (!deltas.has(k)) deltas.set(k, { fy, name: (e.name || '').trim(), targets, debit: 0, credit: 0 });
             deltas.get(k)[side] += sign * (parseFloat(e.amount) || 0);
         };
         debit.forEach(e => add(e, 'debit'));
@@ -227,14 +308,26 @@ function buildDeltas({ newTxns, changedTxns, cancelledTxns }, activeFY, fiscalYe
  * @param {Object} params.activeFY - { id, name, startDate, endDate }
  * @param {Object} params.currentUser
  * @param {Function} params.onProgress - callback(statusText)
+ * @param {Map} [params.existing] - id → stored data, when the caller has already read every
+ *   doc that could match (ids missing from it are treated as new)
+ * @param {boolean} [params.allowEmpty] - nothing to save is fine (mirror sync), not an error
+ * @param {Map<string,string>} [params.ledgerGuids] - lowercase ledger name → Tally GUID, from a
+ *   ledger list fetched with these vouchers. Default: the ledger list cached in this browser.
  */
-export async function executeFirestorePush({ transactions, activeFY, currentUser, onProgress }) {
+export async function executeFirestorePush({ transactions, activeFY, currentUser, onProgress, existing, allowEmpty = false, ledgerGuids, ledgerInfo }) {
     const progress = onProgress || (() => {});
 
     progress('Checking which vouchers are already saved...');
-    const c = await classify(transactions, activeFY);
+    const c = await classify(transactions, activeFY, existing || null);
 
     if (c.valid.length === 0 && c.cancelledTxns.length === 0) {
+        if (allowEmpty) {
+            return {
+                totalPushed: 0, skippedCount: c.skippedCount, newTransactionCount: 0, updatedTransactionCount: 0,
+                unchangedCount: 0, deletedCount: 0, affectedAccountCount: 0, newAccountCount: 0, newAccountNames: [],
+                syncedAccountCount: 0, fyName: activeFY.name, touchedAccounts: [],
+            };
+        }
         throw new Error(
             `No valid transactions found for ${activeFY.name} (${activeFY.startDate} to ${activeFY.endDate}). ` +
             (c.skippedCount > 0 ? `All ${c.skippedCount} were outside the FY range.` : '')
@@ -244,17 +337,24 @@ export async function executeFirestorePush({ transactions, activeFY, currentUser
     const toWrite = [...c.newTxns, ...c.changedTxns.map(x => x.txn)];
     const toDelete = c.cancelledTxns.map(x => x.txn.id);
 
-    // Accounts touched by any write/delete (new names + old names being reversed)
+    // Accounts touched by any write/delete (new names + old names being reversed).
+    // A saved entry that already has its accountId needs no name lookup — and its
+    // name may be an old one, which must not create a new account.
     const names = new Set();
     toWrite.forEach(t => accountNamesOf(t).forEach(n => names.add(n)));
-    c.changedTxns.forEach(({ old }) => accountNamesOf(old).forEach(n => names.add(n)));
-    c.cancelledTxns.forEach(({ old }) => accountNamesOf(old).forEach(n => names.add(n)));
+    const oldNames = (t) => { const { debit, credit } = entriesOf(t); return [...debit, ...credit].filter(e => !e.accountId).map(e => (e.name || '').trim()).filter(n => n && n !== '-'); };
+    c.changedTxns.forEach(({ old }) => oldNames(old).forEach(n => names.add(n)));
+    c.cancelledTxns.forEach(({ old }) => oldNames(old).forEach(n => names.add(n)));
 
     progress(`Matching ${names.size} accounts...`);
-    const accountIds = names.size > 0 ? await fetchAccountIdsByName([...names]) : new Map();
+    const nameToGuid = ledgerGuids || cachedLedgerGuids();
+    const infoByName = ledgerInfo || cachedLedgerInfo();
+    const { map: accountIds, links } = names.size > 0
+        ? await resolveAccountIds([...names], nameToGuid)
+        : { map: new Map(), links: [] };
 
-    // Auto-create accounts that don't exist yet
-    const createOps = [];
+    // Auto-create accounts that don't exist yet; save the Tally GUID on accounts found by name
+    const createOps = links.map(l => ({ ref: doc(db, 'accounts', l.id), data: { tallyGuids: arrayUnion(l.guid) }, merge: true }));
     let newAccountCount = 0;
     const newAccountNames = [];
     for (const name of names) {
@@ -264,9 +364,15 @@ export async function executeFirestorePush({ transactions, activeFY, currentUser
         newAccountCount++;
         newAccountNames.push(name);
         accountIds.set(key, [newId]);
+        const guid = nameToGuid.get(key);
+        const info = infoByName.get(key) || {};
         createOps.push({
             ref: doc(db, 'accounts', newId),
-            data: { id: newId, name, group: '', openingBalance: 0, openingBalanceType: '', address: '', contact: '', isNewAutoCreated: true },
+            data: {
+                id: newId, name, group: info.group || '', openingBalance: 0, openingBalanceType: '',
+                address: info.address || '', contact: info.contact || '', isNewAutoCreated: true,
+                ...(guid ? { tallyGuids: [guid] } : {}),
+            },
         });
         createOps.push({
             ref: doc(db, 'accounts', newId, 'fiscalYears', activeFY.id),
@@ -279,10 +385,10 @@ export async function executeFirestorePush({ transactions, activeFY, currentUser
         });
     }
     if (createOps.length > 0) {
-        progress(`Creating ${newAccountCount} new account(s)...`);
+        if (newAccountCount > 0) progress(`Creating ${newAccountCount} new account(s)...`);
         for (const chunk of chunkArray(createOps, BATCH_LIMIT)) {
             const batch = writeBatch(db);
-            chunk.forEach(op => batch.set(op.ref, op.data));
+            chunk.forEach(op => (op.merge ? batch.set(op.ref, op.data, { merge: true }) : batch.set(op.ref, op.data)));
             await batch.commit();
         }
     }
@@ -290,6 +396,9 @@ export async function executeFirestorePush({ transactions, activeFY, currentUser
     // Write new/changed vouchers, delete cancelled ones
     const writeOps = toWrite.map(t => {
         const record = toStoredRecord(t);
+        // Each entry points at its account by id (names are only for display)
+        if (record.allDebitEntries) record.allDebitEntries = withAccountIds(record.allDebitEntries, accountIds);
+        if (record.allCreditEntries) record.allCreditEntries = withAccountIds(record.allCreditEntries, accountIds);
         const ids = new Set();
         accountNamesOf(t).forEach(n => (accountIds.get(lower(n)) || []).forEach(id => ids.add(id)));
         record.involvedAccountIds = [...ids];
@@ -311,10 +420,16 @@ export async function executeFirestorePush({ transactions, activeFY, currentUser
     // Balances: apply deltas to each account's FY document
     progress('Updating account balances...');
     const fiscalYears = await fetchFiscalYears();
-    const { deltas } = buildDeltas(c, activeFY, fiscalYears);
+    const targetsOf = (e) => {
+        const byName = accountIds.get(lower(e.name)) || [];
+        if (!e.accountId) return byName;
+        // Saved entry: its own account (plus that account's duplicate docs, when the name still matches)
+        return byName.includes(e.accountId) ? byName : [e.accountId];
+    };
+    const { deltas } = buildDeltas(c, activeFY, fiscalYears, targetsOf);
     const targets = [];
     for (const d of deltas.values()) {
-        (accountIds.get(lower(d.name)) || []).forEach(accId => targets.push({ accId, d }));
+        d.targets.forEach(accId => targets.push({ accId, d }));
     }
     const fySnaps = await inGroups(targets, 20, ({ accId, d }) => getDoc(doc(db, 'accounts', accId, 'fiscalYears', d.fy.id)));
     const fyOps = targets.map(({ accId, d }, i) => {
@@ -359,7 +474,8 @@ export async function executeFirestorePush({ transactions, activeFY, currentUser
         updatedTransactionCount: c.changedTxns.length,
         unchangedCount: c.unchangedCount,
         deletedCount: toDelete.length,
-        affectedAccountCount: new Set([...deltas.values()].map(d => lower(d.name))).size,
+        affectedAccountCount: new Set([...deltas.values()].map(d => d.targets.join(',') || lower(d.name))).size,
+        touchedAccounts: [...names].map(lower),
         newAccountCount,
         newAccountNames,
         syncedAccountCount: fyOps.length,

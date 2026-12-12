@@ -35,3 +35,5 @@ tally-proxy/build-tmp
 # Tally Proxy remote access (secret pairing token + downloaded cloudflared)
 tally-proxy/proxy-remote.json
 tally-proxy/bin/
+.env.local
+.env.*.local

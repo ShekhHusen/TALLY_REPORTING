@@ -25,8 +25,9 @@ const CLOUDFLARED_DOWNLOAD_URL =
     'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe';
 
 // Same public Firebase web config the web app falls back to (src/firebase.js)
-const DEFAULT_FIREBASE_PROJECT_ID = 'jbmt-reporting';
-const DEFAULT_FIREBASE_API_KEY = 'AIzaSyDxUdNuacE9J08BoebrY4Ax63CD4phZXj4';
+const DEFAULT_FIREBASE_PROJECT_ID = 'tally-reporting';
+const OLD_DEFAULT_FIREBASE_PROJECT_ID = 'jbmt-reporting';
+const DEFAULT_FIREBASE_API_KEY = 'AIzaSyCrqNgwRJ0RqZqZRJlETX7nTgwEltCO33g';
 
 // ─────────────────────────────────────────────────────────
 // Config + pairing token
@@ -53,6 +54,13 @@ export function loadRemoteConfig(dir = APP_DIR) {
         changed = true;
     }
     if (cfg.tunnelEnabled === undefined) { cfg.tunnelEnabled = true; changed = true; }
+    // Installed PCs saved the previous project as the default — move them to the new one
+    // (the pairing code stays). A project set by hand is left alone.
+    if (cfg.firebaseProjectId === OLD_DEFAULT_FIREBASE_PROJECT_ID) {
+        cfg.firebaseProjectId = DEFAULT_FIREBASE_PROJECT_ID;
+        cfg.firebaseApiKey = DEFAULT_FIREBASE_API_KEY;
+        changed = true;
+    }
     if (!cfg.firebaseProjectId) { cfg.firebaseProjectId = DEFAULT_FIREBASE_PROJECT_ID; changed = true; }
     if (!cfg.firebaseApiKey) { cfg.firebaseApiKey = DEFAULT_FIREBASE_API_KEY; changed = true; }
 

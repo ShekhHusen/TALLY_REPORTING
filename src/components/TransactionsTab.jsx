@@ -9,6 +9,7 @@ import AccountSearchDropdown from './AccountSearchDropdown';
 import TodayInterferenceModal from './TodayInterferenceModal';
 import { fetchFiscalYears, getCurrentFYObject } from '../utils/fiscalYear';
 import { deleteTransactionRecord } from '../utils/transactionOperations';
+import { showCurrentNames, searchNamesFor } from '../utils/accountNames';
 
 export default function TransactionsTab({ updateTrigger, allowedAccount, currentUser, setUpdateTrigger }) {
     // Dropdown Data
@@ -112,7 +113,11 @@ export default function TransactionsTab({ updateTrigger, allowedAccount, current
 
             const targetAccount = allowedAccount || accountName;
             if (targetAccount) {
-                constraints.push(where('involvedAccountsLower', 'array-contains', targetAccount.toLowerCase().trim()));
+                // Current name + names from before a Tally rename (old vouchers keep the old one)
+                const names = await searchNamesFor(targetAccount);
+                constraints.push(names.length > 1
+                    ? where('involvedAccountsLower', 'array-contains-any', names)
+                    : where('involvedAccountsLower', 'array-contains', targetAccount.toLowerCase().trim()));
             }
 
             if (isLoadMore && lastVisible) {
@@ -125,6 +130,7 @@ export default function TransactionsTab({ updateTrigger, allowedAccount, current
             
             let fetched = [];
             snap.forEach(d => fetched.push({ id: d.id, ...d.data() }));
+            fetched = await showCurrentNames(fetched);
 
             if (isLoadMore) {
                 setTransactions(prev => [...prev, ...fetched]);

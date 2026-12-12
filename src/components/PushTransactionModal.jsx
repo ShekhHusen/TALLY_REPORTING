@@ -3,6 +3,7 @@ import { db } from '../firebase';
 import { collection, getDocs, doc, getDoc, setDoc, addDoc, query, where, orderBy, serverTimestamp } from 'firebase/firestore';
 import { fetchFiscalYears, getCurrentFYObject } from '../utils/fiscalYear';
 import AccountSearchDropdown from './AccountSearchDropdown';
+import { withAccountIds } from '../utils/accountRefs';
 
 export default function PushTransactionModal({ isOpen, onClose, currentUser, onSave }) {
   const [formDate, setFormDate] = useState(new Date().toISOString().split('T')[0]);
@@ -107,10 +108,11 @@ export default function PushTransactionModal({ isOpen, onClose, currentUser, onS
         const allDebitAccounts = [debitNameTrimmed];
         const allCreditAccounts = [creditNameTrimmed];
 
-        const allDebitEntries = [{ name: debitNameTrimmed, amount: amountNum }];
-        const allCreditEntries = [{ name: creditNameTrimmed, amount: amountNum }];
+        const allDebitEntries = withAccountIds([{ name: debitNameTrimmed, amount: amountNum }], accountDocMap);
+        const allCreditEntries = withAccountIds([{ name: creditNameTrimmed, amount: amountNum }], accountDocMap);
 
         await addDoc(collection(db, 'transactions'), {
+          source: 'manual', // typed in the app — the Tally mirror never touches it
           date: formDate,
           type: voucherType,
           voucherNo: voucherNo,

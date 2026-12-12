@@ -47,7 +47,7 @@ export default function TallyAccountCompareModal({
                     : Promise.resolve({ vouchers: [], source: 'none' }),
                 targetRow.account ? loadAppAccountVouchers(targetRow.account, fy) : Promise.resolve([]),
             ]);
-            const cmp = compareAccountVouchers(tallyRes.vouchers, appTxns, targetRow.name);
+            const cmp = compareAccountVouchers(tallyRes.vouchers, appTxns, targetRow.name, targetRow.account);
             setData({ source: tallyRes.source, appTxns, cmp });
             setPhase('done');
         } catch (e) {
