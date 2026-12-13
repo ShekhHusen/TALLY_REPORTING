@@ -108,6 +108,8 @@ export default function TallySyncTab({ currentUser, setUpdateTrigger }) {
     // ── Fiscal Year (for Firestore Push) ──
     const [fyOptions, setFyOptions] = useState([]);
     const [selectedFYId, setSelectedFYId] = useState('');
+    // The mirror card has its own FY, so syncing an old year doesn't move the live push off the current one
+    const [mirrorFYId, setMirrorFYId] = useState('');
 
     // ── Push Modal ──
     const [showPushModal, setShowPushModal] = useState(false);
@@ -210,8 +212,9 @@ export default function TallySyncTab({ currentUser, setUpdateTrigger }) {
                 const fys = await fetchFiscalYears();
                 setFyOptions(fys);
                 const current = getCurrentFYObject(fys);
-                if (current) setSelectedFYId(current.id);
-                else if (fys.length > 0) setSelectedFYId(fys[0].id);
+                const initialId = current?.id || fys[0]?.id || '';
+                setSelectedFYId(initialId);
+                setMirrorFYId(initialId);
             } catch (e) {
                 console.warn('Could not load fiscal years for push:', e);
             }
@@ -221,6 +224,8 @@ export default function TallySyncTab({ currentUser, setUpdateTrigger }) {
 
     // Derived: active FY object
     const activeFY = useMemo(() => fyOptions.find(f => f.id === selectedFYId) || null, [fyOptions, selectedFYId]);
+
+    const mirrorFY = useMemo(() => fyOptions.find(f => f.id === mirrorFYId) || null, [fyOptions, mirrorFYId]);
 
     // Latest values for the live-push loop without restarting its timer
     const activeFYRef = useRef(activeFY);
@@ -1071,14 +1076,16 @@ export default function TallySyncTab({ currentUser, setUpdateTrigger }) {
                     {activeSubTab === 'dashboard' && (
                         <div className="p-4 sm:p-6 space-y-5 max-w-7xl mx-auto">
                             <TallyMirrorCard
-                                key={activeFY?.id || 'none'}
+                                key={mirrorFY?.id || 'none'}
                                 connected={connectionStatus === 'connected'}
                                 companyName={selectedCompany}
                                 tallyUrl={tallyUrl}
-                                fy={activeFY}
+                                fy={mirrorFY}
+                                fyOptions={fyOptions}
+                                onSelectFY={setMirrorFYId}
                                 currentUser={currentUser}
                                 onDataChanged={() => setUpdateTrigger && setUpdateTrigger(prev => prev + 1)}
-                                onOpenCompare={() => setActiveSubTab('compare')}
+                                onOpenCompare={() => { if (mirrorFY) setSelectedFYId(mirrorFY.id); setActiveSubTab('compare'); }}
                             />
 
                             <AccountIdMigrationCard

@@ -48,7 +48,9 @@ const fromSigned = (n) => ({ amount: Math.abs(round2(n)), type: n < 0 ? 'Cr' : (
  */
 export async function planMirror({ companyName, tallyUrl, fy, full = false, onProgress = () => {} }) {
     onProgress('Reading voucher list from Tally (GUID + AlterID)...');
-    const tally = await fetchVoucherFingerprints(companyName, fy.startDate, fy.endDate, tallyUrl, { onProgress });
+    const listed = await fetchVoucherFingerprints(companyName, fy.startDate, fy.endDate, tallyUrl, { onProgress });
+    // Only the selected FY's dates, whatever period Tally answered with
+    const tally = new Map([...listed].filter(([, t]) => !t.date || (t.date >= fy.startDate && t.date <= fy.endDate)));
 
     onProgress('Reading Firebase index...');
     const index = await loadSyncIndex(fy);
@@ -71,6 +73,8 @@ export async function planMirror({ companyName, tallyUrl, fy, full = false, onPr
         plannedAt: Date.now(),
         summary: {
             tallyCount: tally.size,
+            // Each year can be its own Tally company: set when this FY was last synced from another one
+            previousCompany: index.status?.companyName && index.status.companyName !== companyName ? index.status.companyName : '',
             firebaseCount: bootstrap ? bootstrap.txns.length : null,
             toFetch: diff.fetch.length,
             newCount: diff.newCount,
@@ -229,6 +233,7 @@ export async function applyMirror(plan, { currentUser, onProgress = () => {} } =
         lastRunAt: report.at,
         lastRunBy: currentUser?.name || 'Tally Sync',
         bootstrapped: true,
+        companyName: plan.companyName,
         mismatched: balances.mismatched.slice(0, 300),
         lastResult: {
             newCount: report.newCount, updatedCount: report.updatedCount,

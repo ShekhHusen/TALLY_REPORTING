@@ -8,6 +8,11 @@ import { isAccountMigrationRunning } from '../utils/accountIdMigration';
 const AUTO_EVERY_MS = 30 * 60 * 1000;
 const AUTO_MIN_GAP_MS = 25 * 60 * 1000; // another device may have just run it
 
+const fmtDay = (iso) => {
+    const d = new Date(`${iso}T00:00:00`);
+    return Number.isNaN(d.getTime()) ? (iso || '—') : d.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
+};
+
 const fmtWhen = (iso) => {
     if (!iso) return '—';
     try {
@@ -19,7 +24,7 @@ const fmtWhen = (iso) => {
  * Tally → Firebase mirror for the selected FY: "Sync now", first-run preview + confirm,
  * and an automatic run every 30 minutes while Tally is connected.
  */
-export default function TallyMirrorCard({ connected, companyName, tallyUrl, fy, currentUser, onDataChanged, onOpenCompare }) {
+export default function TallyMirrorCard({ connected, companyName, tallyUrl, fy, fyOptions = [], onSelectFY, currentUser, onDataChanged, onOpenCompare }) {
     const [status, setStatus] = useState(null);       // syncIndex {fy}_status doc
     const [phase, setPhase] = useState('idle');        // idle | planning | preview | applying | done | error
     const [progress, setProgress] = useState('');
@@ -80,8 +85,9 @@ export default function TallyMirrorCard({ connected, companyName, tallyUrl, fy, 
         try {
             const p = await planMirror({ companyName, tallyUrl, fy, full, onProgress: setProgress });
             const s = p.summary;
-            // First run, or an unusually large removal: show the numbers and wait for a confirm
-            const needsConfirm = s.bootstrap || s.toRemove > Math.max(50, s.tallyCount * 0.05);
+            // First run, a different company than last time, nothing in Tally for these dates, or an
+            // unusually large removal: show the numbers and wait for a confirm
+            const needsConfirm = s.bootstrap || s.previousCompany || s.tallyCount === 0 || s.toRemove > Math.max(50, s.tallyCount * 0.05);
             if (needsConfirm) {
                 if (auto) { setPhase('idle'); return; }
                 setPlan(p);
@@ -127,6 +133,11 @@ export default function TallyMirrorCard({ connected, companyName, tallyUrl, fy, 
                         <p className="text-[11px] font-semibold text-slate-500">
                             Keeps Firebase identical to Tally — sends only new or changed vouchers, and removes vouchers deleted or cancelled in Tally.
                         </p>
+                        {fy && (
+                            <p className="text-[11px] font-bold text-slate-800 mt-0.5">
+                                Syncs {fmtDay(fy.startDate)} → {fmtDay(fy.endDate)}{companyName && connected ? ` from ${companyName}` : ''}
+                            </p>
+                        )}
                         <p className="text-[11px] font-bold text-slate-600 mt-0.5">
                             Last sync: {fmtWhen(status?.lastRunAt)}
                             {last && ` · ${last.newCount} new, ${last.updatedCount} updated, ${last.removedCount} removed`}
@@ -134,7 +145,18 @@ export default function TallyMirrorCard({ connected, companyName, tallyUrl, fy, 
                         </p>
                     </div>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 flex-wrap shrink-0">
+                {/* Locked while working: changing the FY remounts this card */}
+                <select
+                    value={fy?.id || ''}
+                    onChange={(e) => onSelectFY?.(e.target.value)}
+                    disabled={busy || phase === 'preview'}
+                    aria-label="Fiscal year to sync"
+                    className="text-xs font-bold bg-white border border-slate-200 rounded-xl px-2.5 py-2 text-slate-800 shadow-2xs focus:outline-none focus:ring-1 focus:ring-emerald-500 disabled:opacity-50"
+                >
+                    {fyOptions.length === 0 && <option value="">No FY</option>}
+                    {fyOptions.map(f => <option key={f.id} value={f.id}>{f.name}{f.locked ? ' (locked)' : ''}</option>)}
+                </select>
                 {status?.bootstrapped && (
                     <button
                         type="button"
@@ -175,8 +197,21 @@ export default function TallyMirrorCard({ connected, companyName, tallyUrl, fy, 
                     <p className="font-extrabold text-amber-900">
                         {plan.summary.bootstrap
                             ? (status?.bootstrapped ? 'Full check — review what will happen:' : 'First sync — review what will happen:')
-                            : 'Many vouchers will be removed — review first:'}
+                            : plan.summary.toRemove > 0 ? 'Vouchers will be removed — review first:' : 'Review before syncing:'}
                     </p>
+                    <p className="text-amber-900 font-semibold">
+                        {plan.fy.name}: {fmtDay(plan.fy.startDate)} → {fmtDay(plan.fy.endDate)}, from {plan.companyName}
+                    </p>
+                    {plan.summary.previousCompany && (
+                        <p className="text-rose-700 font-extrabold">
+                            This FY was last synced from {plan.summary.previousCompany}. Confirm only if {plan.companyName} is the right company for it.
+                        </p>
+                    )}
+                    {plan.summary.tallyCount === 0 && (
+                        <p className="text-rose-700 font-extrabold">
+                            {plan.companyName} has no vouchers in these dates — probably the wrong company for this FY. Cancel and choose the right one in Configure.
+                        </p>
+                    )}
                     <ul className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                         <Stat label="Vouchers in Tally" value={plan.summary.tallyCount} />
                         {plan.summary.bootstrap && <Stat label="In Firebase (this FY)" value={plan.summary.firebaseCount} />}
