@@ -144,7 +144,16 @@ export default function AccountsTab({ updateTrigger, setUpdateTrigger, allowedAc
     // All data state
     const [allAccounts, setAllAccounts] = useState([]);
     const [currentPage, setCurrentPage] = useState(1);
-    const pageSize = 10;
+    // Rows per page: 10, 50, 100 or 'all'. Remembered across visits.
+    const [pageSizeOption, setPageSizeOption] = useState(() => {
+        const saved = localStorage.getItem('accountsPageSize');
+        return ['10', '50', '100', 'all'].includes(saved) ? saved : '10';
+    });
+    const handlePageSizeChange = (value) => {
+        setPageSizeOption(value);
+        localStorage.setItem('accountsPageSize', value);
+        setCurrentPage(1);
+    };
 
     useEffect(() => {
         const initData = async () => {
@@ -400,10 +409,14 @@ export default function AccountsTab({ updateTrigger, setUpdateTrigger, allowedAc
         return sortConfig.direction === 'ascending' ? ' ↑' : ' ↓';
     };
 
+    const pageSize = pageSizeOption === 'all'
+        ? Math.max(1, sortedAccounts.length)
+        : Number(pageSizeOption);
+
     const paginatedAccounts = useMemo(() => {
         const start = (currentPage - 1) * pageSize;
         return sortedAccounts.slice(start, start + pageSize);
-    }, [sortedAccounts, currentPage]);
+    }, [sortedAccounts, currentPage, pageSize]);
 
     const totalPages = Math.max(1, Math.ceil(sortedAccounts.length / pageSize));
     const hasNextPage = currentPage < totalPages;
@@ -1787,10 +1800,24 @@ export default function AccountsTab({ updateTrigger, setUpdateTrigger, allowedAc
 
                 <div className="flex flex-row justify-between items-center px-3 py-3 sm:py-2 bg-white sm:bg-gray-50 border-t border-gray-200 shrink-0">
                     {/* Desktop Showing */}
-                    <span className="hidden sm:inline text-sm text-gray-700 font-medium w-auto text-left">
-                        Showing {sortedAccounts.length === 0 ? 0 : (currentPage - 1) * pageSize + 1} - {Math.min(currentPage * pageSize, sortedAccounts.length)} of {sortedAccounts.length} accounts
-                    </span>
-                    <div className="flex w-full sm:w-auto gap-2 items-center justify-between sm:justify-end">
+                    <div className="flex items-center gap-2 shrink-0 mr-2 sm:mr-0">
+                        <span className="hidden sm:inline text-sm text-gray-700 font-medium w-auto text-left">
+                            Showing {sortedAccounts.length === 0 ? 0 : (currentPage - 1) * pageSize + 1} - {Math.min(currentPage * pageSize, sortedAccounts.length)} of {sortedAccounts.length} accounts
+                        </span>
+                        <select
+                            value={pageSizeOption}
+                            onChange={(e) => handlePageSizeChange(e.target.value)}
+                            disabled={loadingAccounts}
+                            title="Accounts per page"
+                            className="py-1 px-1.5 text-xs sm:text-sm font-medium text-gray-700 bg-white border border-gray-300 rounded focus:outline-none focus:ring-1 focus:ring-blue-400 disabled:opacity-40"
+                        >
+                            <option value="10">10</option>
+                            <option value="50">50</option>
+                            <option value="100">100</option>
+                            <option value="all">All</option>
+                        </select>
+                    </div>
+                    <div className="flex flex-1 sm:flex-none sm:w-auto gap-2 items-center justify-between sm:justify-end">
                         <button 
                             disabled={currentPage === 1 || loadingAccounts}
                             onClick={() => setCurrentPage(1)}
